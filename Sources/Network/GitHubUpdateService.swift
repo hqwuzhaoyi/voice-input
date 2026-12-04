@@ -48,7 +48,7 @@ final class GitHubUpdateService: AppUpdateServicing, Sendable {
 
     init(
         owner: String = "hqwuzhaoyi",
-        repo: String = "voice-gateway",
+        repo: String = "voice-input",
         currentVersion: String? = nil,
         session: URLSession = .shared
     ) {

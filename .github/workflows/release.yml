@@ -1,0 +1,174 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version number (defaults to Info.plist)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-15
+    env:
+      HAS_SIGNING_CERT: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 != '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: meta
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VERSION="${{ inputs.version }}"
+            VERSION="${VERSION#v}"
+          else
+            VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
+          fi
+
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" Resources/Info.plist
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Run unit tests
+        run: |
+          xcodebuild \
+            -project VoiceInput.xcodeproj \
+            -scheme VoiceInput \
+            -destination 'platform=macOS' \
+            test \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Import signing certificate
+        if: env.HAS_SIGNING_CERT == 'true'
+        env:
+          CERT_BASE64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="${RUNNER_TEMP}/build.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          echo "KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+
+          echo "$CERT_BASE64" | base64 --decode > "${RUNNER_TEMP}/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "${RUNNER_TEMP}/cert.p12" \
+            -P "$CERT_PASSWORD" \
+            -A \
+            -t cert \
+            -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+      - name: Build signed Release app
+        if: env.HAS_SIGNING_CERT == 'true'
+        env:
+          DEVELOPMENT_TEAM: ${{ secrets.MACOS_DEVELOPMENT_TEAM }}
+        run: |
+          xcodebuild \
+            -project VoiceInput.xcodeproj \
+            -scheme VoiceInput \
+            -configuration Release \
+            -destination 'platform=macOS' \
+            -derivedDataPath build/dd \
+            DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" \
+            build
+
+      - name: Build Release app (ad-hoc signed)
+        if: env.HAS_SIGNING_CERT != 'true'
+        run: |
+          xcodebuild \
+            -project VoiceInput.xcodeproj \
+            -scheme VoiceInput \
+            -configuration Release \
+            -destination 'platform=macOS' \
+            -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+          codesign --force --deep --sign - -o runtime \
+            --entitlements Resources/VoiceInput.entitlements \
+            build/dd/Build/Products/Release/VoiceInput.app
+
+      - name: Clean up temporary keychain
+        if: always() && env.HAS_SIGNING_CERT == 'true'
+        run: |
+          rm -f "${RUNNER_TEMP}/cert.p12"
+          if [[ -n "${KEYCHAIN_PATH:-}" ]]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+
+      - name: Verify app bundle and icon
+        run: |
+          APP_PATH="build/dd/Build/Products/Release/VoiceInput.app"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          test -s "${APP_PATH}/Contents/Resources/AppIcon.icns"
+
+      - name: Package and verify DMG
+        id: dmg
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          DMG_NAME="VoiceInput-${VERSION}-arm64.dmg"
+          STAGING="build/dmg-staging"
+
+          mkdir -p "$STAGING"
+          ditto build/dd/Build/Products/Release/VoiceInput.app "${STAGING}/VoiceInput.app"
+          ln -s /Applications "${STAGING}/Applications"
+
+          hdiutil create \
+            -volname "VoiceInput ${VERSION}" \
+            -srcfolder "$STAGING" \
+            -ov \
+            -format UDZO \
+            "build/${DMG_NAME}"
+          hdiutil verify "build/${DMG_NAME}"
+
+          SHA256="$(shasum -a 256 "build/${DMG_NAME}" | awk '{print $1}')"
+          echo "name=${DMG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "path=build/${DMG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.dmg.outputs.name }}
+          path: ${{ steps.dmg.outputs.path }}
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+          DMG_NAME="${{ steps.dmg.outputs.name }}"
+          DMG_PATH="${{ steps.dmg.outputs.path }}"
+          SHA256="${{ steps.dmg.outputs.sha256 }}"
+          NOTES=$(printf '### VoiceInput macOS v%s\n\n- Built automatically by GitHub Actions.\n- **Asset**: `%s`\n- **SHA-256**: `%s`' "$VERSION" "$DMG_NAME" "$SHA256")
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG_PATH" --clobber
+            gh release edit "$TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" "$DMG_PATH" \
+              --title "VoiceInput macOS v${VERSION}" \
+              --notes "$NOTES"
+          fi

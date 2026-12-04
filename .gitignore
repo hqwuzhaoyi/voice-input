@@ -1,0 +1,6 @@
+.build/
+build/
+VoiceInput.xcodeproj/
+*.xcuserdata
+default.profraw
+.DS_Store
