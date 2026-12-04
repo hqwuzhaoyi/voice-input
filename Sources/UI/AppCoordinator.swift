@@ -27,6 +27,8 @@ final class AppCoordinator {
     var history: [TranscriptEntry] = []
     var availableDevices: [AudioDeviceInfo] = []
     var hotkeyEngineRunning: Bool = false
+    var updateState: AppUpdateState = .idle
+    var currentAppVersion: String
 
     var gatewayAPIKey: String {
         didSet {
@@ -62,6 +64,8 @@ final class AppCoordinator {
     private let keychain: any KeychainStoring
     private let settingsStore: any SettingsStoring
     private let historyStore: any HistoryStoring
+    private let updateService: (any AppUpdateServicing)?
+    private let onTerminateForUpdate: (@MainActor () -> Void)?
 
     private let onSoundStart: (@Sendable () -> Void)?
     private let onSoundStop: (@Sendable () -> Void)?
@@ -82,6 +86,9 @@ final class AppCoordinator {
     private var realtimeConnectTask: Task<Void, Never>?
     private var realtimeEventsTask: Task<Void, Never>?
     private var autoDismissTask: Task<Void, Never>?
+    private var updateTask: Task<Void, Never>?
+    private var autoUpdateCheckTask: Task<Void, Never>?
+    private var lastAvailableRelease: AppUpdateRelease?
 
     private var activeRealtimeSession: (any RealtimeTranscriptionSessionProtocol)?
     private var pendingPCMChunks: [Data] = []
@@ -103,6 +110,8 @@ final class AppCoordinator {
         keychain: any KeychainStoring,
         settingsStore: any SettingsStoring,
         historyStore: any HistoryStoring,
+        updateService: (any AppUpdateServicing)? = nil,
+        onTerminateForUpdate: (@MainActor () -> Void)? = nil,
         onSoundStart: (@Sendable () -> Void)? = nil,
         onSoundStop: (@Sendable () -> Void)? = nil,
         onSoundSuccess: (@Sendable () -> Void)? = nil,
@@ -121,6 +130,11 @@ final class AppCoordinator {
         self.keychain = keychain
         self.settingsStore = settingsStore
         self.historyStore = historyStore
+        self.updateService = updateService
+        self.onTerminateForUpdate = onTerminateForUpdate
+        self.currentAppVersion = updateService?.currentVersionString
+            ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
+            ?? "0.1.0"
 
         self.onSoundStart = onSoundStart
         self.onSoundStop = onSoundStop
@@ -152,11 +166,24 @@ final class AppCoordinator {
         if probeGateway {
             await testGatewayConnection()
         }
+
+        if settings.autoCheckForUpdates, updateService != nil {
+            autoUpdateCheckTask?.cancel()
+            autoUpdateCheckTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(3))
+                guard let self, !Task.isCancelled else { return }
+                await self.checkForUpdates(userInitiated: false)
+            }
+        }
     }
 
     func shutdown() {
         hotkeyEventsTask?.cancel()
         hotkeyEventsTask = nil
+        autoUpdateCheckTask?.cancel()
+        autoUpdateCheckTask = nil
+        updateTask?.cancel()
+        updateTask = nil
         cancelActiveRecordingTasks()
         autoDismissTask?.cancel()
         autoDismissTask = nil
@@ -670,6 +697,108 @@ final class AppCoordinator {
             llmTestResult = output
         } catch {
             llmTestResult = "测试失败：\(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Software Updates
+
+    func checkForUpdates(userInitiated: Bool) async {
+        guard let updateService else {
+            if userInitiated {
+                updateState = .failed(message: "未配置更新服务。", releaseURL: nil)
+            }
+            return
+        }
+
+        switch updateState {
+        case .checking, .downloading, .installing:
+            return
+        case .idle, .upToDate, .available, .failed:
+            break
+        }
+
+        if userInitiated {
+            updateState = .checking
+        }
+
+        do {
+            if let release = try await updateService.checkLatestRelease() {
+                lastAvailableRelease = release
+                updateState = .available(release)
+            } else {
+                lastAvailableRelease = nil
+                if userInitiated || updateState != .idle {
+                    updateState = .upToDate(checkedAt: Date())
+                }
+            }
+        } catch {
+            if userInitiated {
+                let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                updateState = .failed(message: message, releaseURL: lastAvailableRelease?.htmlURL)
+            }
+        }
+    }
+
+    func installAvailableUpdate() {
+        guard let updateService else { return }
+        let release: AppUpdateRelease
+        switch updateState {
+        case .available(let available):
+            release = available
+        case .failed:
+            if let cached = lastAvailableRelease {
+                release = cached
+            } else {
+                Task { await checkForUpdates(userInitiated: true) }
+                return
+            }
+        default:
+            return
+        }
+
+        lastAvailableRelease = release
+        updateState = .downloading(release: release, progress: 0)
+
+        updateTask?.cancel()
+        updateTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await updateService.downloadAndInstall(
+                    release: release,
+                    onProgress: { [weak self] progress in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            if case .downloading = self.updateState {
+                                self.updateState = .downloading(release: release, progress: progress)
+                            }
+                        }
+                    },
+                    onStage: { [weak self] stage in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.updateState = .installing(release: release, stage: stage)
+                        }
+                    }
+                )
+                guard !Task.isCancelled else { return }
+                self.onTerminateForUpdate?()
+            } catch is CancellationError {
+                self.updateState = .available(release)
+            } catch {
+                let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                self.updateState = .failed(message: message, releaseURL: release.htmlURL)
+            }
+            self.updateTask = nil
+        }
+    }
+
+    func cancelUpdateDownload() {
+        updateTask?.cancel()
+        updateTask = nil
+        if let release = lastAvailableRelease {
+            updateState = .available(release)
+        } else {
+            updateState = .idle
         }
     }
 

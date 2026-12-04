@@ -416,6 +416,151 @@ final class GatewayAndStorageTests: XCTestCase {
         let afterClear = try await freshStore.loadEntries()
         XCTAssertTrue(afterClear.isEmpty)
     }
+
+    // MARK: - GitHub Update Service Tests
+
+    func testSemanticVersionParsingAndComparison() {
+        let v1 = AppSemanticVersion(parsing: "macos-v0.1.2")
+        let v2 = AppSemanticVersion(parsing: "v0.10.0")
+        let v3 = AppSemanticVersion(parsing: "0.2.9-beta.1")
+        let v4 = AppSemanticVersion(parsing: "1.4")
+
+        XCTAssertEqual(v1, AppSemanticVersion(major: 0, minor: 1, patch: 2))
+        XCTAssertEqual(v1?.displayString, "0.1.2")
+        XCTAssertEqual(v4, AppSemanticVersion(major: 1, minor: 4, patch: 0))
+        XCTAssertTrue(v2! > v3!)
+        XCTAssertTrue(v3! > v1!)
+        XCTAssertNil(AppSemanticVersion(parsing: "invalid-tag"))
+    }
+
+    func testGitHubUpdateSelectsNewestDMGAndExtractsSHA256() {
+        let current = AppSemanticVersion(major: 0, minor: 1, patch: 1)
+        let bodySHA = String(repeating: "a", count: 64)
+        let digestHex = String(repeating: "f", count: 64)
+
+        let releases: [GitHubReleaseDTO] = [
+            GitHubReleaseDTO(
+                tagName: "macos-v0.9.0",
+                name: "Draft Future",
+                body: nil,
+                htmlURL: "https://github.com/hqwuzhaoyi/voice-gateway/releases/tag/macos-v0.9.0",
+                draft: true,
+                prerelease: false,
+                publishedAt: nil,
+                assets: [
+                    GitHubReleaseAssetDTO(
+                        name: "VoiceInput-0.9.0-arm64.dmg",
+                        size: 1_234_567,
+                        browserDownloadURL: "https://example.com/0.9.0.dmg",
+                        digest: "sha256:\(digestHex)"
+                    )
+                ]
+            ),
+            GitHubReleaseDTO(
+                tagName: "v2.0.0",
+                name: "Gateway Server Only",
+                body: "No macOS DMG asset",
+                htmlURL: "https://github.com/hqwuzhaoyi/voice-gateway/releases/tag/v2.0.0",
+                draft: false,
+                prerelease: false,
+                publishedAt: nil,
+                assets: [
+                    GitHubReleaseAssetDTO(
+                        name: "voice-gateway-linux.tar.gz",
+                        size: 500_000,
+                        browserDownloadURL: "https://example.com/gateway.tar.gz",
+                        digest: nil
+                    )
+                ]
+            ),
+            GitHubReleaseDTO(
+                tagName: "macos-v0.1.2",
+                name: "VoiceInput macOS v0.1.2",
+                body: "SHA-256: \(bodySHA)",
+                htmlURL: "https://github.com/hqwuzhaoyi/voice-gateway/releases/tag/macos-v0.1.2",
+                draft: false,
+                prerelease: false,
+                publishedAt: "2026-12-04T09:15:00Z",
+                assets: [
+                    GitHubReleaseAssetDTO(
+                        name: "VoiceInput-0.1.2-arm64.dmg",
+                        size: 1_350_000,
+                        browserDownloadURL: "https://example.com/VoiceInput-0.1.2-arm64.dmg",
+                        digest: "sha256:\(digestHex)"
+                    )
+                ]
+            )
+        ]
+
+        let selected = GitHubUpdateService.selectLatestUpdate(from: releases, currentVersion: current)
+        XCTAssertNotNil(selected)
+        XCTAssertEqual(selected?.tagName, "macos-v0.1.2")
+        XCTAssertEqual(selected?.version, AppSemanticVersion(major: 0, minor: 1, patch: 2))
+        XCTAssertEqual(selected?.assetName, "VoiceInput-0.1.2-arm64.dmg")
+        XCTAssertEqual(selected?.expectedSHA256, digestHex)
+
+        // When already at 0.1.2, returns nil
+        XCTAssertNil(
+            GitHubUpdateService.selectLatestUpdate(
+                from: releases,
+                currentVersion: AppSemanticVersion(major: 0, minor: 1, patch: 2)
+            )
+        )
+        // Body fallback SHA extraction works when asset digest is absent
+        XCTAssertEqual(
+            GitHubUpdateService.extractSHA256(assetDigest: nil, releaseBody: "Checksum: `\(bodySHA)`"),
+            bodySHA
+        )
+    }
+
+    func testGitHubUpdateServiceCheckLatestReleaseOverMockHTTP() async throws {
+        let capture = RequestCapture()
+        let digestHex = String(repeating: "c", count: 64)
+        let json = """
+        [
+          {
+            "tag_name": "macos-v0.1.2",
+            "name": "VoiceInput macOS v0.1.2",
+            "body": "新增应用内自动更新",
+            "html_url": "https://github.com/hqwuzhaoyi/voice-gateway/releases/tag/macos-v0.1.2",
+            "draft": false,
+            "prerelease": false,
+            "published_at": "2026-12-04T09:20:00Z",
+            "assets": [
+              {
+                "name": "VoiceInput-0.1.2-arm64.dmg",
+                "size": 1400000,
+                "browser_download_url": "https://github.com/hqwuzhaoyi/voice-gateway/releases/download/macos-v0.1.2/VoiceInput-0.1.2-arm64.dmg",
+                "digest": "sha256:\(digestHex)"
+              }
+            ]
+          }
+        ]
+        """
+
+        MockURLProtocolStore.shared.setHandler { request in
+            capture.record(request: request)
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, Data(json.utf8))
+        }
+
+        let service = GitHubUpdateService(
+            owner: "hqwuzhaoyi",
+            repo: "voice-gateway",
+            currentVersion: "0.1.1",
+            session: makeMockSession()
+        )
+        let latest = try await service.checkLatestRelease()
+
+        XCTAssertEqual(capture.lastRequest?.url?.absoluteString, "https://api.github.com/repos/hqwuzhaoyi/voice-gateway/releases?per_page=20")
+        XCTAssertEqual(latest?.version, AppSemanticVersion(major: 0, minor: 1, patch: 2))
+        XCTAssertEqual(latest?.expectedSHA256, digestHex)
+    }
 }
 
 // MARK: - URLProtocol Mock Helpers

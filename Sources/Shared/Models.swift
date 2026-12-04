@@ -154,6 +154,7 @@ struct AppSettings: Codable, Equatable, Sendable {
     var playSoundEffects: Bool
     var hudPosition: HUDPosition
     var launchAtLogin: Bool
+    var autoCheckForUpdates: Bool
 
     // LLM Rewrite
     var enableLLMRewrite: Bool
@@ -182,6 +183,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         playSoundEffects: Bool = true,
         hudPosition: HUDPosition = .bottomCenter,
         launchAtLogin: Bool = false,
+        autoCheckForUpdates: Bool = true,
         enableLLMRewrite: Bool = false,
         llmBaseURL: String = "https://api.openai.com/v1",
         llmModel: String = "gpt-4o-mini",
@@ -205,6 +207,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.playSoundEffects = playSoundEffects
         self.hudPosition = hudPosition
         self.launchAtLogin = launchAtLogin
+        self.autoCheckForUpdates = autoCheckForUpdates
         self.enableLLMRewrite = enableLLMRewrite
         self.llmBaseURL = llmBaseURL
         self.llmModel = llmModel
@@ -235,6 +238,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.playSoundEffects = try container.decodeIfPresent(Bool.self, forKey: .playSoundEffects) ?? defaults.playSoundEffects
         self.hudPosition = try container.decodeIfPresent(HUDPosition.self, forKey: .hudPosition) ?? defaults.hudPosition
         self.launchAtLogin = try container.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? defaults.launchAtLogin
+        self.autoCheckForUpdates = try container.decodeIfPresent(Bool.self, forKey: .autoCheckForUpdates) ?? defaults.autoCheckForUpdates
 
         self.enableLLMRewrite = try container.decodeIfPresent(Bool.self, forKey: .enableLLMRewrite) ?? defaults.enableLLMRewrite
         self.llmBaseURL = try container.decodeIfPresent(String.self, forKey: .llmBaseURL) ?? defaults.llmBaseURL
@@ -515,6 +519,90 @@ enum HotkeyEvent: Equatable, Sendable {
     case cancelPressed
 }
 
+// MARK: - App Update Models
+
+/// Semantic version parsed from GitHub release tags (e.g. `macos-v0.1.2`, `v0.1.2`, `0.1.2`).
+struct AppSemanticVersion: Comparable, Equatable, Hashable, Codable, Sendable {
+    let major: Int
+    let minor: Int
+    let patch: Int
+
+    init(major: Int, minor: Int, patch: Int) {
+        self.major = major
+        self.minor = minor
+        self.patch = patch
+    }
+
+    init?(parsing raw: String) {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["macos-v", "macos-V", "v", "V"] {
+            if cleaned.hasPrefix(prefix) {
+                cleaned.removeFirst(prefix.count)
+                break
+            }
+        }
+        if let dashIdx = cleaned.firstIndex(of: "-") {
+            cleaned = String(cleaned[..<dashIdx])
+        }
+        if let plusIdx = cleaned.firstIndex(of: "+") {
+            cleaned = String(cleaned[..<plusIdx])
+        }
+
+        let parts = cleaned.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 2 || parts.count == 3,
+              let major = Int(parts[0]),
+              let minor = Int(parts[1]) else {
+            return nil
+        }
+        let patch: Int
+        if parts.count == 3 {
+            guard let parsedPatch = Int(parts[2]) else { return nil }
+            patch = parsedPatch
+        } else {
+            patch = 0
+        }
+        guard major >= 0, minor >= 0, patch >= 0 else { return nil }
+        self.major = major
+        self.minor = minor
+        self.patch = patch
+    }
+
+    var displayString: String {
+        "\(major).\(minor).\(patch)"
+    }
+
+    static func < (lhs: AppSemanticVersion, rhs: AppSemanticVersion) -> Bool {
+        if lhs.major != rhs.major { return lhs.major < rhs.major }
+        if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
+        return lhs.patch < rhs.patch
+    }
+}
+
+/// Metadata for an installable `VoiceInput` DMG release fetched from GitHub Releases.
+struct AppUpdateRelease: Equatable, Sendable {
+    var tagName: String
+    var version: AppSemanticVersion
+    var title: String
+    var releaseNotes: String
+    var htmlURL: URL
+    var publishedAt: Date?
+    var assetName: String
+    var downloadURL: URL
+    var assetSizeBytes: Int64
+    var expectedSHA256: String?
+}
+
+/// UI state machine for checking, downloading, and applying in-app updates.
+enum AppUpdateState: Equatable, Sendable {
+    case idle
+    case checking
+    case upToDate(checkedAt: Date)
+    case available(AppUpdateRelease)
+    case downloading(release: AppUpdateRelease, progress: Double)
+    case installing(release: AppUpdateRelease, stage: String)
+    case failed(message: String, releaseURL: URL?)
+}
+
 // MARK: - Errors
 
 /// Shared domain error type with user-facing Chinese messages.
@@ -535,6 +623,7 @@ enum VoiceInputError: LocalizedError, Equatable, Sendable {
     case emptyTranscript
     case realtimeConnectionFailed(String)
     case llmRewriteFailed(String)
+    case updateFailed(String)
     case keychainError(Int32)
     case storageError(String)
 
@@ -576,6 +665,8 @@ enum VoiceInputError: LocalizedError, Equatable, Sendable {
                 : "Realtime 实时语音连接失败：\(detail)"
         case .llmRewriteFailed(let detail):
             return "LLM 文本润色失败：\(detail)"
+        case .updateFailed(let detail):
+            return "应用更新失败：\(detail)"
         case .keychainError(let status):
             return "钥匙串读写失败（状态码 \(status)）。"
         case .storageError(let detail):

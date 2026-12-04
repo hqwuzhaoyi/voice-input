@@ -229,6 +229,58 @@ final class AppCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.history.count, 1)
         XCTAssertEqual(coordinator.history.first?.finalText, "重试成功文本")
     }
+
+    // MARK: - 7. In-App Update Checks & Install State Machine
+
+    func testUpdateCheckAndInstallLifecycle() async throws {
+        let deps = MockDependencies()
+        let release = AppUpdateRelease(
+            tagName: "macos-v0.1.2",
+            version: AppSemanticVersion(major: 0, minor: 1, patch: 2),
+            title: "VoiceInput macOS v0.1.2",
+            releaseNotes: "支持应用内自动更新",
+            htmlURL: URL(string: "https://github.com/hqwuzhaoyi/voice-gateway/releases/tag/macos-v0.1.2")!,
+            publishedAt: Date(),
+            assetName: "VoiceInput-0.1.2-arm64.dmg",
+            downloadURL: URL(string: "https://example.com/VoiceInput-0.1.2-arm64.dmg")!,
+            assetSizeBytes: 1_350_000,
+            expectedSHA256: nil
+        )
+
+        // Silent auto-check failure keeps .idle
+        deps.updater.nextCheckResult = .failure(VoiceInputError.updateFailed("offline"))
+        let coordinator = deps.makeCoordinator()
+        await coordinator.checkForUpdates(userInitiated: false)
+        XCTAssertEqual(coordinator.updateState, .idle)
+
+        // User-initiated check failure transitions to .failed
+        await coordinator.checkForUpdates(userInitiated: true)
+        if case .failed(let message, _) = coordinator.updateState {
+            XCTAssertTrue(message.contains("offline"))
+        } else {
+            XCTFail("Expected .failed state")
+        }
+
+        // Up-to-date when nil returned
+        deps.updater.nextCheckResult = .success(nil)
+        await coordinator.checkForUpdates(userInitiated: true)
+        if case .upToDate = coordinator.updateState {
+            // ok
+        } else {
+            XCTFail("Expected .upToDate state, got \(coordinator.updateState)")
+        }
+
+        // Available update -> install triggers progress, stage, and terminate callback
+        deps.updater.nextCheckResult = .success(release)
+        await coordinator.checkForUpdates(userInitiated: true)
+        XCTAssertEqual(coordinator.updateState, .available(release))
+
+        coordinator.installAvailableUpdate()
+        try await Task.sleep(for: .milliseconds(60))
+
+        XCTAssertEqual(deps.updater.installCalls, 1)
+        XCTAssertEqual(deps.terminateCalls, 1)
+    }
 }
 
 // MARK: - Swift 6 Protocol Mocks
@@ -244,6 +296,8 @@ private final class MockDependencies {
     let keychain = InMemoryKeychainStore()
     let settingsStore = InMemorySettingsStore()
     let historyStore = InMemoryHistoryStore()
+    let updater = MockAppUpdateService()
+    var terminateCalls = 0
 
     func makeCoordinator() -> AppCoordinator {
         AppCoordinator(
@@ -255,7 +309,11 @@ private final class MockDependencies {
             llmClient: llm,
             keychain: keychain,
             settingsStore: settingsStore,
-            historyStore: historyStore
+            historyStore: historyStore,
+            updateService: updater,
+            onTerminateForUpdate: { [weak self] in
+                self?.terminateCalls += 1
+            }
         )
     }
 }
@@ -553,5 +611,39 @@ private actor InMemoryHistoryStore: HistoryStoring {
 
     func clearAll() async throws {
         entries.removeAll()
+    }
+}
+
+private final class MockAppUpdateService: AppUpdateServicing, @unchecked Sendable {
+    let currentVersionString: String = "0.1.1"
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    private struct State: Sendable {
+        var nextCheckResult: Result<AppUpdateRelease?, Error> = .success(nil)
+        var installCalls = 0
+    }
+
+    var nextCheckResult: Result<AppUpdateRelease?, Error> {
+        get { lock.withLock { $0.nextCheckResult } }
+        set { lock.withLock { $0.nextCheckResult = newValue } }
+    }
+
+    var installCalls: Int {
+        lock.withLock { $0.installCalls }
+    }
+
+    func checkLatestRelease() async throws -> AppUpdateRelease? {
+        try lock.withLock { $0.nextCheckResult }.get()
+    }
+
+    func downloadAndInstall(
+        release: AppUpdateRelease,
+        onProgress: @escaping @Sendable (Double) -> Void,
+        onStage: @escaping @Sendable (String) -> Void
+    ) async throws {
+        lock.withLock { $0.installCalls += 1 }
+        onProgress(0.5)
+        try await Task.sleep(for: .milliseconds(10))
+        onStage("正在替换应用并重启…")
     }
 }

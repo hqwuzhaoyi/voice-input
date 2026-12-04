@@ -230,8 +230,193 @@ private struct GeneralSettingsTab: View {
                             .labelsHidden()
                     }
                 }
+
+                SoftwareUpdateCard(coordinator: coordinator)
             }
             .padding(24)
+        }
+    }
+}
+
+// MARK: - Software Update Card
+
+private struct SoftwareUpdateCard: View {
+    @Bindable var coordinator: AppCoordinator
+
+    var body: some View {
+        SettingsSectionCard(title: "软件更新") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        Text("当前版本 v\(coordinator.currentAppVersion)")
+                            .font(.system(size: 13, weight: .medium).monospacedDigit())
+
+                        Text(statusSubtitle)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(statusColor)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 12)
+
+                    actionControls
+                }
+
+                if case .downloading(_, let progress) = coordinator.updateState {
+                    HStack(spacing: 10) {
+                        ProgressView(value: progress)
+                            .progressViewStyle(.linear)
+                        Text("\(Int((progress * 100).rounded()))%")
+                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 38, alignment: .trailing)
+                    }
+                }
+
+                if case .available(let release) = coordinator.updateState,
+                   !release.releaseNotes.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("v\(release.version.displayString) 更新说明")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("在 GitHub 查看") {
+                                NSWorkspace.shared.open(release.htmlURL)
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 11.5))
+                        }
+
+                        Text(release.releaseNotes)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(5)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(VoiceInputTheme.subtleSurface)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(VoiceInputTheme.hairlineBorder, lineWidth: 1)
+                    )
+                }
+            }
+
+            Divider()
+
+            SettingsRow(
+                title: "启动时自动检查更新",
+                subtitle: "定期从 GitHub Releases 检测 VoiceInput 新版本"
+            ) {
+                Toggle("", isOn: $coordinator.settings.autoCheckForUpdates)
+                    .labelsHidden()
+            }
+        }
+    }
+
+    private var statusSubtitle: String {
+        switch coordinator.updateState {
+        case .idle:
+            return "从 GitHub Releases 检查并一键安装最新版本"
+        case .checking:
+            return "正在检查 GitHub Release…"
+        case .upToDate(let checkedAt):
+            let formatted = checkedAt.formatted(date: .omitted, time: .shortened)
+            return "已是最新版本（\(formatted) 已检查）"
+        case .available(let release):
+            let sizeMB = Double(release.assetSizeBytes) / (1024 * 1024)
+            let sizeText = release.assetSizeBytes > 0
+                ? String(format: " · %.1f MB", sizeMB)
+                : ""
+            return "发现新版本 v\(release.version.displayString)\(sizeText)"
+        case .downloading(let release, _):
+            return "正在下载 v\(release.version.displayString)…"
+        case .installing(_, let stage):
+            return stage
+        case .failed(let message, _):
+            return message
+        }
+    }
+
+    private var statusColor: Color {
+        switch coordinator.updateState {
+        case .available:
+            return .accentColor
+        case .upToDate:
+            return VoiceInputTheme.emerald
+        case .failed:
+            return VoiceInputTheme.danger
+        case .idle, .checking, .downloading, .installing:
+            return .secondary
+        }
+    }
+
+    @ViewBuilder
+    private var actionControls: some View {
+        switch coordinator.updateState {
+        case .idle, .upToDate:
+            Button("检查更新") {
+                Task { await coordinator.checkForUpdates(userInitiated: true) }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+        case .checking:
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("检查中")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+
+        case .available:
+            HStack(spacing: 8) {
+                Button("重新检查") {
+                    Task { await coordinator.checkForUpdates(userInitiated: true) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button("下载并更新") {
+                    coordinator.installAvailableUpdate()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+
+        case .downloading:
+            Button("取消") {
+                coordinator.cancelUpdateDownload()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+        case .installing:
+            ProgressView()
+                .controlSize(.small)
+
+        case .failed(_, let releaseURL):
+            HStack(spacing: 8) {
+                if let releaseURL {
+                    Button("前往下载") {
+                        NSWorkspace.shared.open(releaseURL)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Button("重试") {
+                    coordinator.installAvailableUpdate()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
         }
     }
 }

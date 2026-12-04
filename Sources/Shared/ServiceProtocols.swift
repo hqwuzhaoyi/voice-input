@@ -141,3 +141,22 @@ protocol HistoryStoring: Sendable {
     func delete(id: UUID) async throws
     func clearAll() async throws
 }
+
+// MARK: - App Update Protocol (`Sources/Network/`, owned by gateway-client)
+
+/// Checks GitHub Releases for newer `VoiceInput` DMG builds and installs them atomically.
+protocol AppUpdateServicing: Sendable {
+    var currentVersionString: String { get }
+
+    /// Fetches releases and returns the newest release strictly greater than `currentVersionString`,
+    /// or `nil` when already on the latest version.
+    func checkLatestRelease() async throws -> AppUpdateRelease?
+
+    /// Downloads the DMG, verifies SHA-256 & code signature, stages the replacement `.app`,
+    /// and schedules an atomic swap + relaunch after the caller terminates.
+    func downloadAndInstall(
+        release: AppUpdateRelease,
+        onProgress: @escaping @Sendable (Double) -> Void,
+        onStage: @escaping @Sendable (String) -> Void
+    ) async throws
+}

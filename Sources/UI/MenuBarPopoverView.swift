@@ -27,6 +27,12 @@ struct MenuBarPopoverView: View {
                     .padding(.bottom, 10)
             }
 
+            if case .available(let release) = coordinator.updateState {
+                updateAvailableBanner(release: release)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 10)
+            }
+
             quickControlsSection
                 .padding(.horizontal, 14)
                 .padding(.bottom, 12)
@@ -192,6 +198,38 @@ struct MenuBarPopoverView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(VoiceInputTheme.warning.opacity(0.28), lineWidth: 1)
+        )
+    }
+
+    private func updateAvailableBanner(release: AppUpdateRelease) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(Color.accentColor)
+
+            Text("发现新版本 v\(release.version.displayString)")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            Spacer()
+
+            Button("前往更新") {
+                openSettingsTab(.general)
+            }
+            .font(.system(size: 11.5, weight: .semibold))
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7.5)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.accentColor.opacity(0.10))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(0.25), lineWidth: 1)
         )
     }
 

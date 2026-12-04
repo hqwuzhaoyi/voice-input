@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 @MainActor
@@ -18,6 +19,8 @@ extension AppCoordinator {
             keychain: KeychainStore(),
             settingsStore: settingsStore,
             historyStore: HistoryStore(),
+            updateService: GitHubUpdateService(),
+            onTerminateForUpdate: { NSApplication.shared.terminate(nil) },
             onSoundStart: { soundPlayer.playStart() },
             onSoundStop: { soundPlayer.playStop() },
             onSoundSuccess: { soundPlayer.playSuccess() },
