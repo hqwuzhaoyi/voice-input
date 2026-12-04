@@ -27,6 +27,7 @@ struct HotkeyStateMachine: Sendable {
     }
 
     static let fnKeyCode: UInt16 = 63
+    static let globeKeyCode: UInt16 = 179
     static let escapeKeyCode: UInt16 = 53
     static let rightOptionKeyCode: UInt16 = 61
     static let rightCommandKeyCode: UInt16 = 54
@@ -81,12 +82,19 @@ struct HotkeyStateMachine: Sendable {
         flags: UInt64,
         at timestamp: TimeInterval
     ) -> HotkeyOutput {
-        if keyCode == Self.fnKeyCode {
+        if keyCode == Self.fnKeyCode || keyCode == Self.globeKeyCode {
             return handleFnFlagsChanged(flags: flags, at: timestamp)
         }
 
-        // Any other modifier pressed while Fn is down aborts Fn dictation as a combo.
+        // Handle Fn release or ignore benign flag ticks while Fn is held.
         if isFnDown {
+            if (flags & Self.maskSecondaryFn) == 0 {
+                return handleFnFlagsChanged(flags: flags, at: timestamp)
+            }
+            if (flags & Self.significantModifierMask) == 0 {
+                return .empty
+            }
+
             fnComboAborted = true
             lastShortFnTapAt = nil
             if activeMode == .fnHold {
@@ -326,7 +334,7 @@ struct HotkeyStateMachine: Sendable {
             let shouldScheduleHold = activeMode == .idle && settings.enableFnHoldToTalk
             return HotkeyOutput(
                 events: [],
-                shouldSuppressEvent: true,
+                shouldSuppressEvent: false,
                 scheduleHoldTimerAfter: shouldScheduleHold ? Self.fnHoldThreshold : nil,
                 cancelHoldTimer: false
             )
@@ -354,7 +362,7 @@ struct HotkeyStateMachine: Sendable {
                 lastShortFnTapAt = nil
                 return HotkeyOutput(
                     events: [.holdEnded],
-                    shouldSuppressEvent: true,
+                    shouldSuppressEvent: false,
                     scheduleHoldTimerAfter: nil,
                     cancelHoldTimer: true
                 )
@@ -365,14 +373,14 @@ struct HotkeyStateMachine: Sendable {
                     lastShortFnTapAt = nil
                     return HotkeyOutput(
                         events: [.handsFreeToggled],
-                        shouldSuppressEvent: true,
+                        shouldSuppressEvent: false,
                         scheduleHoldTimerAfter: nil,
                         cancelHoldTimer: true
                     )
                 }
                 return HotkeyOutput(
                     events: [],
-                    shouldSuppressEvent: fnEnabled,
+                    shouldSuppressEvent: false,
                     scheduleHoldTimerAfter: nil,
                     cancelHoldTimer: true
                 )
@@ -396,7 +404,7 @@ struct HotkeyStateMachine: Sendable {
                         activeMode = .fnLocked
                         return HotkeyOutput(
                             events: [.handsFreeToggled],
-                            shouldSuppressEvent: true,
+                            shouldSuppressEvent: false,
                             scheduleHoldTimerAfter: nil,
                             cancelHoldTimer: true
                         )
@@ -409,7 +417,7 @@ struct HotkeyStateMachine: Sendable {
 
                 return HotkeyOutput(
                     events: [],
-                    shouldSuppressEvent: true,
+                    shouldSuppressEvent: false,
                     scheduleHoldTimerAfter: nil,
                     cancelHoldTimer: true
                 )

@@ -4,20 +4,10 @@ import SwiftUI
 @main
 struct VoiceInputApp: App {
     @NSApplicationDelegateAdaptor(VoiceInputAppDelegate.self) private var appDelegate
-    @State private var coordinator: AppCoordinator
-    @State private var hudController: FloatingHUDController
-
-    init() {
-        let coordinator = AppCoordinator.makeLive()
-        let hudController = FloatingHUDController(coordinator: coordinator)
-        _coordinator = State(initialValue: coordinator)
-        _hudController = State(initialValue: hudController)
-        appDelegate.configure(coordinator: coordinator, hudController: hudController)
-    }
 
     var body: some Scene {
         MenuBarExtra {
-            MenuBarPopoverView(coordinator: coordinator)
+            MenuBarPopoverView(coordinator: appDelegate.coordinator)
         } label: {
             Image(systemName: menuBarSymbolName)
                 .symbolRenderingMode(.hierarchical)
@@ -25,14 +15,14 @@ struct VoiceInputApp: App {
         .menuBarExtraStyle(.window)
 
         Window("VoiceInput 设置", id: "settings") {
-            SettingsWindowView(coordinator: coordinator)
+            SettingsWindowView(coordinator: appDelegate.coordinator)
         }
         .defaultSize(width: 780, height: 540)
         .windowResizability(.contentSize)
     }
 
     private var menuBarSymbolName: String {
-        switch coordinator.hudState {
+        switch appDelegate.coordinator.hudState {
         case .recording:
             return "waveform.circle.fill"
         case .transcribing, .polishing:
@@ -45,13 +35,15 @@ struct VoiceInputApp: App {
 
 @MainActor
 final class VoiceInputAppDelegate: NSObject, NSApplicationDelegate {
-    private var coordinator: AppCoordinator?
-    private var hudController: FloatingHUDController?
+    let coordinator: AppCoordinator
+    let hudController: FloatingHUDController
     private var previewWindow: NSWindow?
 
-    func configure(coordinator: AppCoordinator, hudController: FloatingHUDController) {
+    override init() {
+        let coordinator = AppCoordinator.makeLive()
         self.coordinator = coordinator
-        self.hudController = hudController
+        self.hudController = FloatingHUDController(coordinator: coordinator)
+        super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -60,8 +52,6 @@ final class VoiceInputAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        guard let coordinator, let hudController else { return }
-
         if let previewMode = ProcessInfo.processInfo.environment["VOICEINPUT_PREVIEW_MODE"],
            !previewMode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             applyPreviewMode(previewMode, coordinator: coordinator, hudController: hudController)
@@ -69,8 +59,18 @@ final class VoiceInputAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         hudController.start()
-        Task { @MainActor in
-            await coordinator.start(probeGateway: true)
+        Task { @MainActor [weak self] in
+            await self?.coordinator.start(probeGateway: true)
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+              !coordinator.isPreviewMode else {
+            return
+        }
+        Task { @MainActor [weak self] in
+            await self?.coordinator.refreshPermissions()
         }
     }
 

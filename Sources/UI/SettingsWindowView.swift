@@ -1197,6 +1197,59 @@ private struct PermissionsSettingsTab: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+
+                SettingsSectionCard(title: "最近运行日志") {
+                    HStack {
+                        Text("记录热键触发、录音耗时、网关响应与粘贴结果，便于排查异常")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+
+                        Spacer()
+
+                        if !coordinator.diagnosticLogs.isEmpty {
+                            CopyFeedbackButton(
+                                textToCopy: coordinator.diagnosticLogs.joined(separator: "\n"),
+                                compact: false
+                            )
+
+                            Button("清空") {
+                                coordinator.clearDiagnosticLogs()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    if coordinator.diagnosticLogs.isEmpty {
+                        Text("暂无运行日志")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.tertiary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 6)
+                    } else {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 4) {
+                                ForEach(Array(coordinator.diagnosticLogs.enumerated()), id: \.offset) { _, line in
+                                    Text(line)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.primary)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                            .padding(8)
+                        }
+                        .frame(maxHeight: 140)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color(nsColor: .textBackgroundColor))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(VoiceInputTheme.hairlineBorder, lineWidth: 1)
+                        )
+                    }
+                }
             }
             .padding(24)
         }

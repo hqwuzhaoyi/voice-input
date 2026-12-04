@@ -27,6 +27,7 @@ final class AppCoordinator {
     var history: [TranscriptEntry] = []
     var availableDevices: [AudioDeviceInfo] = []
     var hotkeyEngineRunning: Bool = false
+    private(set) var diagnosticLogs: [String] = []
     var updateState: AppUpdateState = .idle
     var currentAppVersion: String
 
@@ -192,6 +193,7 @@ final class AppCoordinator {
     // MARK: - Hotkey & Manual Dictation Actions
 
     func handleHotkeyEvent(_ event: HotkeyEvent) async {
+        logEvent("热键事件: \(Self.describeHotkeyEvent(event))（当前状态: \(Self.describeHUDState(hudState))）")
         switch event {
         case .holdStarted:
             guard canStartNewRecording else { return }
@@ -237,6 +239,7 @@ final class AppCoordinator {
     }
 
     func cancelRecording() async {
+        logEvent("取消录音")
         autoDismissTask?.cancel()
         autoDismissTask = nil
         await teardownRealtimeSession()
@@ -298,6 +301,7 @@ final class AppCoordinator {
         do {
             try await audioService.startRecording(deviceUID: settings.selectedInputDeviceUID)
         } catch {
+            logEvent("启动录音失败: \(error.localizedDescription)")
             if settings.playSoundEffects { onSoundError?() }
             hudState = .error(message: error.localizedDescription, canRetry: false)
             return
@@ -305,6 +309,7 @@ final class AppCoordinator {
 
         let startedAt = Date()
         hudState = .recording(locked: locked, startedAt: startedAt, liveTranscript: "")
+        logEvent("开始录音（mode=\(settings.transcriptionMode.rawValue), locked=\(locked)）")
         if settings.playSoundEffects { onSoundStart?() }
 
         startLevelStreamMonitor()
@@ -329,7 +334,9 @@ final class AppCoordinator {
         do {
             // Stop first so AudioRecordingService flushes any trailing 24 kHz chunk into pcmChunkStream.
             recording = try await audioService.stopRecording()
+            logEvent("结束录音: \(String(format: "%.2fs", recording.duration)), \(recording.byteCount) B")
         } catch {
+            logEvent("停止录音失败: \(error.localizedDescription)")
             pcmForwardTask?.cancel()
             pcmForwardTask = nil
             await teardownRealtimeSession()
@@ -410,6 +417,7 @@ final class AppCoordinator {
                         wasPolished = true
                     }
                 } catch {
+                    logEvent("LLM 润色失败，保留原文: \(error.localizedDescription)")
                     // Graceful fallback: keep raw STT text so dictation is never lost.
                 }
             }
@@ -418,6 +426,7 @@ final class AppCoordinator {
                 text: finalText,
                 restoreClipboard: settings.restoreClipboardAfterPaste
             )
+            logEvent("文本输出（\(Self.describeDelivery(delivery))），长度 \(finalText.count) 字")
 
             let entry = TranscriptEntry(
                 rawText: rawText,
@@ -430,13 +439,18 @@ final class AppCoordinator {
                 wasPolished: wasPolished,
                 deliveryOutcome: delivery
             )
-            try? await historyStore.append(entry)
+            do {
+                try await historyStore.append(entry)
+            } catch {
+                logEvent("历史保存失败: \(error.localizedDescription)")
+            }
             await reloadHistory()
 
             if settings.playSoundEffects { onSoundSuccess?() }
             hudState = .success(result: delivery, preview: finalText)
             scheduleAutoDismiss()
         } catch {
+            logEvent("转写流程失败: \(error.localizedDescription)")
             if settings.playSoundEffects { onSoundError?() }
             hudState = .error(
                 message: error.localizedDescription,
@@ -463,9 +477,11 @@ final class AppCoordinator {
                     let wsText = try await wsSession.commitAndFinish()
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     if !wsText.isEmpty {
+                        logEvent("Realtime 完成（\(wsText.count) 字）")
                         return (wsText, "realtime", .realtimeWS, sttModel)
                     }
                 } catch {
+                    logEvent("Realtime 异常: \(error.localizedDescription)")
                     await wsSession.cancel()
                     if !settings.realtimeFallbackToHTTP {
                         throw error
@@ -474,6 +490,7 @@ final class AppCoordinator {
             }
 
             if settings.realtimeFallbackToHTTP {
+                logEvent("Realtime 无结果，自动回退 HTTP STT（\(settings.sttModel)）")
                 let fallback = try await gatewayClient.transcribe(
                     wavData: recording.wavData,
                     settings: settings,
@@ -481,6 +498,7 @@ final class AppCoordinator {
                 )
                 let cleaned = fallback.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !cleaned.isEmpty else { throw VoiceInputError.emptyTranscript }
+                logEvent("HTTP 回退转写完成（provider=\(fallback.provider ?? "-"), \(fallback.latencyMs)ms）")
                 return (cleaned, fallback.provider, .batchHTTP, settings.sttModel)
             }
 
@@ -495,6 +513,7 @@ final class AppCoordinator {
         )
         let cleaned = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { throw VoiceInputError.emptyTranscript }
+        logEvent("HTTP 转写完成（provider=\(result.provider ?? "-"), \(result.latencyMs)ms）")
         return (cleaned, result.provider, .batchHTTP, sttModel)
     }
 
@@ -668,8 +687,55 @@ final class AppCoordinator {
         do {
             try await hotkeyService.start()
             hotkeyEngineRunning = true
+            logEvent("热键监听已启动")
         } catch {
             hotkeyEngineRunning = false
+            logEvent("热键监听未启动: \(error.localizedDescription)")
+        }
+    }
+
+    func clearDiagnosticLogs() {
+        diagnosticLogs.removeAll()
+    }
+
+    private func logEvent(_ message: String) {
+        let timestamp = Self.diagnosticTimestampFormatter.string(from: Date())
+        diagnosticLogs.append("[\(timestamp)] \(message)")
+        if diagnosticLogs.count > 40 {
+            diagnosticLogs.removeFirst(diagnosticLogs.count - 40)
+        }
+    }
+
+    private static let diagnosticTimestampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+
+    private static func describeHotkeyEvent(_ event: HotkeyEvent) -> String {
+        switch event {
+        case .holdStarted: return "holdStarted"
+        case .holdEnded: return "holdEnded"
+        case .handsFreeToggled: return "handsFreeToggled"
+        case .cancelPressed: return "cancelPressed"
+        }
+    }
+
+    private static func describeHUDState(_ state: HUDState) -> String {
+        switch state {
+        case .idle: return "idle"
+        case .recording(let locked, _, _): return locked ? "recording(locked)" : "recording(hold)"
+        case .transcribing: return "transcribing"
+        case .polishing: return "polishing"
+        case .success: return "success"
+        case .error: return "error"
+        }
+    }
+
+    private static func describeDelivery(_ outcome: DeliveryOutcome) -> String {
+        switch outcome {
+        case .pasted: return "已粘贴到光标"
+        case .copiedOnly(let reason): return "仅复制: \(reason)"
         }
     }
 

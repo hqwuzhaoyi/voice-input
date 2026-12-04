@@ -46,7 +46,8 @@ struct PasteboardSnapshot: Equatable, Sendable {
 /// falling back cleanly when Accessibility is unavailable or the focused field is secure.
 final class PasteController: PasteControlling, @unchecked Sendable {
     private static let virtualKeyANSI_V: CGKeyCode = 9
-    private static let pasteRestoreDelayNanoseconds: UInt64 = 220_000_000
+    private static let pasteSettleDelayNanoseconds: UInt64 = 45_000_000
+    private static let pasteRestoreDelayNanoseconds: UInt64 = 350_000_000
 
     init() {}
 
@@ -74,6 +75,7 @@ final class PasteController: PasteControlling, @unchecked Sendable {
             return NSPasteboard.general.changeCount
         }
 
+        try? await Task.sleep(nanoseconds: Self.pasteSettleDelayNanoseconds)
         Self.postCommandV()
 
         try? await Task.sleep(nanoseconds: Self.pasteRestoreDelayNanoseconds)

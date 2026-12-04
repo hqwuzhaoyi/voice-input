@@ -42,6 +42,9 @@ final class AppCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.history.first?.provider, "gemini:primary")
         XCTAssertEqual(coordinator.history.first?.mode, .batchHTTP)
         XCTAssertNotNil(coordinator.lastRetryAudio)
+        XCTAssertTrue(coordinator.diagnosticLogs.contains { $0.contains("开始录音") })
+        XCTAssertTrue(coordinator.diagnosticLogs.contains { $0.contains("HTTP 转写完成") })
+        XCTAssertTrue(coordinator.diagnosticLogs.contains { $0.contains("文本输出") })
     }
 
     // MARK: - 2. Realtime WS Flow with Live Deltas & LLM Polish

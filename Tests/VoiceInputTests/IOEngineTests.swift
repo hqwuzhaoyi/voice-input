@@ -124,6 +124,42 @@ final class IOEngineTests: XCTestCase {
         XCTAssertTrue(fnUpAfterCancel.events.isEmpty)
     }
 
+    func testGlobeKeyCodeAndSpuriousFlagsChangedWhileFnHeld() {
+        var sm = HotkeyStateMachine(settings: .default)
+
+        // Apple Silicon Globe keyCode 179 hold & release
+        let down = sm.handleFlagsChanged(
+            keyCode: HotkeyStateMachine.globeKeyCode,
+            flags: HotkeyStateMachine.maskSecondaryFn,
+            at: 0.00
+        )
+        XCTAssertFalse(down.shouldSuppressEvent)
+        XCTAssertEqual(down.scheduleHoldTimerAfter, HotkeyStateMachine.fnHoldThreshold)
+
+        let holdStart = sm.handleHoldTimerFired(at: 0.18)
+        XCTAssertEqual(holdStart.events, [.holdStarted])
+        XCTAssertEqual(sm.activeMode, .fnHold)
+
+        // Benign flagsChanged with no significant modifiers and maskSecondaryFn still set must NOT abort
+        let benignTick = sm.handleFlagsChanged(
+            keyCode: 0,
+            flags: HotkeyStateMachine.maskSecondaryFn,
+            at: 0.40
+        )
+        XCTAssertTrue(benignTick.events.isEmpty)
+        XCTAssertEqual(sm.activeMode, .fnHold)
+
+        // Fn release arriving even with a different keyCode (when maskSecondaryFn clears) emits holdEnded
+        let releaseByMask = sm.handleFlagsChanged(
+            keyCode: 0,
+            flags: 0,
+            at: 0.90
+        )
+        XCTAssertEqual(releaseByMask.events, [.holdEnded])
+        XCTAssertFalse(releaseByMask.shouldSuppressEvent)
+        XCTAssertEqual(sm.activeMode, .idle)
+    }
+
     func testFnDoubleTapHandsFreeLockAndSingleTapUnlock() {
         var sm = HotkeyStateMachine(settings: .default)
 
