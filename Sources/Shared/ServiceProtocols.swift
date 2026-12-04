@@ -1,0 +1,143 @@
+import Foundation
+
+// MARK: - voice-gateway HTTP Contract Reference
+//
+// Verified against `src/main.rs` and `src/ingress.rs`:
+//
+// 1. Health Check (`src/main.rs:308`, `src/main.rs:337-339`):
+//    - Route: `GET /healthz`
+//    - Auth: None required
+//    - Response: HTTP 200 `text/plain` body `"ok"`
+//    - Note: Container listens on `:8090`; `docker-compose.yml` maps host `127.0.0.1:8091 -> 8090`.
+//    - Additional informational routes: `GET /` (service metadata JSON), `GET /v1/models` (requires auth),
+//      `GET /v1/quota`.
+//
+// 2. Speech-to-Text (`src/main.rs:295`, `src/ingress.rs:248-282`):
+//    - Route: `POST /v1/audio/transcriptions`
+//    - Auth: `Authorization: Bearer <apiKey>` (optional when gateway has no `GATEWAY_API_KEY` or DB tokens)
+//    - Body: `multipart/form-data` (max body `26 MiB`; Gemini inline channel cap `14 MiB`)
+//      - `file`: 16 kHz mono 16-bit PCM WAV (`audio/wav`, filename e.g. `recording.wav`)
+//      - `model`: optional (e.g. `"whisper-1"`, `"gemini-3.8-flash"`, `"asr-1.0"`, `"gpt-transcribe"`, `"mimo-v2.6-pro"`)
+//      - `language`: optional (`"zh"`, `"en"`, `"ja"`; omitted when `SpeechLanguage.auto`)
+//      - `prompt`: optional context/vocabulary hint from `AppSettings.effectiveSTTPrompt`
+//    - Response: HTTP 200 JSON `{"text": "..."}` + optional header `x-voice-provider`
+//    - Error JSON: `{"error": {"message": "...", "type": "invalid_request_error"}}`
+//
+// 3. Realtime WebSocket Proxy (`GET /v1/realtime`):
+//    - Route: `ws(s)://{baseURL}/v1/realtime?model=gpt-realtime-2.1-mini`
+//    - Auth: `Authorization: Bearer <apiKey>` (also supports `x-goog-api-key`, `api-key`, `?key=`,
+//      or `Sec-WebSocket-Protocol: openai-insecure-api-key.<apiKey>`)
+//    - Protocol: Bidirectional OpenAI Realtime JSON events (`session.update`,
+//      `input_audio_buffer.append` with 24 kHz mono PCM16 LE base64 audio frames,
+//      `input_audio_buffer.commit`, transcription delta/completed events).
+//
+// 4. Optional External LLM Rewrite (`LLMRewriteClientProtocol`):
+//    - `voice-gateway` itself does NOT expose a text-only rewrite endpoint; `/v1/chat/completions`
+//      is dedicated to audio I/O. Therefore LLM post-processing targets an external OpenAI-compatible
+//      `POST {llmBaseURL}/chat/completions` endpoint configured by the user.
+
+// MARK: - IO Service Protocols (`Sources/IO/`, owned by mac-io-engine)
+
+/// Captures microphone audio, emits live waveform level frames & 24 kHz PCM16 chunks,
+/// and encodes a complete 16 kHz mono 16-bit PCM WAV payload on stop.
+protocol AudioRecordingServicing: Sendable {
+    /// Broadcast stream of live RMS & frequency-band meter frames emitted during active recording.
+    var audioLevelStream: AsyncStream<AudioLevelFrame> { get }
+
+    /// Stream of 24 kHz mono signed 16-bit LE PCM chunks emitted live during active recording
+    /// for Realtime WebSocket streaming.
+    var pcmChunkStream: AsyncStream<AudioPCMChunk> { get }
+
+    /// Lists available audio input devices and marks the system default input.
+    func availableInputDevices() async -> [AudioDeviceInfo]
+
+    /// Starts capturing audio from `deviceUID` (or system default when `nil`).
+    func startRecording(deviceUID: String?) async throws
+
+    /// Stops capture and returns the encoded 16 kHz mono 16-bit PCM WAV payload.
+    func stopRecording() async throws -> RecordingResult
+
+    /// Aborts active capture and discards buffered audio without throwing.
+    func cancelRecording() async
+}
+
+/// Monitors global Fn/Globe hold-to-talk, double-tap hands-free lock, Esc cancel, and fallback shortcuts.
+protocol HotkeyMonitoringServicing: Sendable {
+    /// Stream of semantic push-to-talk events delivered to the app coordinator.
+    var eventStream: AsyncStream<HotkeyEvent> { get }
+
+    /// Installs the global event tap / hotkey monitor. Throws if required permissions are missing.
+    func start() async throws
+
+    /// Tears down active event taps and resets transient key state.
+    func stop() async
+
+    /// Applies updated hotkey preferences without recreating consumers of `eventStream`.
+    func updateConfiguration(_ settings: AppSettings) async
+
+    /// Checks Microphone, Accessibility, and Input Monitoring permission status.
+    func currentPermissions() async -> PermissionSnapshot
+}
+
+/// Inserts transcribed text at the active cursor via pasteboard + synthetic `Cmd+V`,
+/// falling back cleanly to `.copiedOnly(reason:)` when Accessibility is absent or target is secure.
+protocol PasteControlling: Sendable {
+    func deliver(text: String, restoreClipboard: Bool) async -> DeliveryOutcome
+}
+
+// MARK: - Network Service Protocols (`Sources/Network/`, owned by gateway-client)
+
+/// Client for `voice-gateway` health probing (`GET /healthz`) and STT (`POST /v1/audio/transcriptions`).
+protocol VoiceGatewayClientProtocol: Sendable {
+    func transcribe(wavData: Data, settings: AppSettings, apiKey: String?) async throws -> STTResult
+    func testConnection(baseURL: String, apiKey: String?) async -> GatewayHealthResult
+}
+
+/// Active bidirectional Realtime WebSocket transcription session.
+protocol RealtimeTranscriptionSessionProtocol: Sendable {
+    /// Incremental connection, delta, replacement, completion, and error events.
+    var events: AsyncStream<RealtimeTranscriptEvent> { get }
+
+    /// Appends a 24 kHz mono signed 16-bit LE PCM audio frame to the Realtime input buffer.
+    func sendAudioChunk(_ pcm16Data: Data) async throws
+
+    /// Commits buffered audio, triggers final transcription completion, and returns the final transcript.
+    func commitAndFinish() async throws -> String
+
+    /// Cancels and closes the Realtime session cleanly.
+    func cancel() async
+}
+
+/// Factory/client for opening `GET /v1/realtime` streaming transcription sessions.
+protocol RealtimeTranscriptionClientProtocol: Sendable {
+    func openSession(settings: AppSettings, apiKey: String?) async throws -> any RealtimeTranscriptionSessionProtocol
+}
+
+/// Client for optional external OpenAI-compatible `/v1/chat/completions` post-processing.
+protocol LLMRewriteClientProtocol: Sendable {
+    func rewrite(text: String, settings: AppSettings, apiKey: String?) async throws -> String
+    func testConnection(settings: AppSettings, apiKey: String?) async throws -> String
+}
+
+// MARK: - Storage Service Protocols (`Sources/Storage/`, owned by gateway-client)
+
+/// Secure Keychain storage for `SecretKeyKind` credentials.
+protocol KeychainStoring: Sendable {
+    func read(key: SecretKeyKind) throws -> String?
+    func save(_ value: String, for key: SecretKeyKind) throws
+    func delete(key: SecretKeyKind) throws
+}
+
+/// Non-secret preferences persistence (e.g. `UserDefaults`).
+protocol SettingsStoring: Sendable {
+    func load() -> AppSettings
+    func save(_ settings: AppSettings)
+}
+
+/// Persistent dictation history store (e.g. JSON file in Application Support).
+protocol HistoryStoring: Sendable {
+    func loadEntries() async throws -> [TranscriptEntry]
+    func append(_ entry: TranscriptEntry) async throws
+    func delete(id: UUID) async throws
+    func clearAll() async throws
+}

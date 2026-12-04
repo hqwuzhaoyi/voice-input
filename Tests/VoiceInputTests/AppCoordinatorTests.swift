@@ -1,0 +1,557 @@
+import Foundation
+import os
+import XCTest
+@testable import VoiceInput
+
+@MainActor
+final class AppCoordinatorTests: XCTestCase {
+    // MARK: - 1. Standard HTTP Hold-to-Talk Flow
+
+    func testStandardHTTPHoldToTalkFlow() async throws {
+        let deps = MockDependencies()
+        deps.gateway.nextResult = .success(
+            STTResult(text: "你好，这是标准模式测试。", provider: "gemini:primary", latencyMs: 120)
+        )
+        deps.paste.nextOutcome = .pasted
+
+        let coordinator = deps.makeCoordinator()
+        await coordinator.start()
+
+        await coordinator.handleHotkeyEvent(.holdStarted)
+        if case .recording(let locked, _, _) = coordinator.hudState {
+            XCTAssertFalse(locked)
+        } else {
+            XCTFail("Expected .recording state, got \(coordinator.hudState)")
+        }
+
+        deps.audio.emitLevel(AudioLevelFrame(rms: 0.5, bands: Array(repeating: 0.4, count: 9), duration: 1.8))
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(coordinator.audioLevels.count, 9)
+        XCTAssertEqual(coordinator.recordingDuration, 1.8, accuracy: 0.01)
+
+        await coordinator.handleHotkeyEvent(.holdEnded)
+
+        XCTAssertEqual(
+            coordinator.hudState,
+            .success(result: .pasted, preview: "你好，这是标准模式测试。")
+        )
+        XCTAssertEqual(deps.paste.deliveredTexts, ["你好，这是标准模式测试。"])
+        XCTAssertEqual(deps.gateway.transcribeCalls, 1)
+        XCTAssertEqual(coordinator.history.count, 1)
+        XCTAssertEqual(coordinator.history.first?.finalText, "你好，这是标准模式测试。")
+        XCTAssertEqual(coordinator.history.first?.provider, "gemini:primary")
+        XCTAssertEqual(coordinator.history.first?.mode, .batchHTTP)
+        XCTAssertNotNil(coordinator.lastRetryAudio)
+    }
+
+    // MARK: - 2. Realtime WS Flow with Live Deltas & LLM Polish
+
+    func testRealtimeWSFlowWithLiveDeltasAndLLMPolish() async throws {
+        let deps = MockDependencies()
+        var settings = AppSettings.default
+        settings.transcriptionMode = .realtimeWS
+        settings.realtimeModel = "gpt-realtime-2.1-mini"
+        settings.enableLLMRewrite = true
+        deps.settingsStore.stored = settings
+
+        let session = MockRealtimeSession()
+        session.finishText = "嗯那个今天测试一下实时语音输入"
+        deps.realtime.nextSession = session
+        deps.llm.nextRewriteResult = .success("今天测试一下实时语音输入。")
+        deps.paste.nextOutcome = .pasted
+
+        let coordinator = deps.makeCoordinator()
+        await coordinator.start()
+
+        await coordinator.handleHotkeyEvent(.handsFreeToggled)
+        if case .recording(let locked, _, _) = coordinator.hudState {
+            XCTAssertTrue(locked)
+        } else {
+            XCTFail("Expected locked .recording state")
+        }
+
+        // Wait for openSession to attach
+        try await Task.sleep(for: .milliseconds(30))
+
+        // Forward PCM chunk and verify WS receives it
+        deps.audio.emitPCM(AudioPCMChunk(pcm16Data: Data(repeating: 0x11, count: 4800)))
+        session.emit(.connected)
+        session.emit(.delta("今天测试"))
+        session.emit(.partialReplace("今天测试一下实时"))
+
+        try await Task.sleep(for: .milliseconds(40))
+
+        XCTAssertTrue(coordinator.isRealtimeConnected)
+        XCTAssertFalse(session.receivedChunks.isEmpty)
+        if case .recording(let locked, _, let live) = coordinator.hudState {
+            XCTAssertTrue(locked)
+            XCTAssertEqual(live, "今天测试一下实时")
+        } else {
+            XCTFail("Expected .recording with liveTranscript, got \(coordinator.hudState)")
+        }
+
+        // Toggle again to stop locked recording
+        await coordinator.handleHotkeyEvent(.handsFreeToggled)
+
+        XCTAssertEqual(
+            coordinator.hudState,
+            .success(result: .pasted, preview: "今天测试一下实时语音输入。")
+        )
+        XCTAssertEqual(deps.gateway.transcribeCalls, 0)
+        XCTAssertEqual(deps.llm.rewriteCalls, 1)
+        XCTAssertEqual(deps.paste.deliveredTexts, ["今天测试一下实时语音输入。"])
+        XCTAssertEqual(coordinator.history.first?.rawText, "嗯那个今天测试一下实时语音输入")
+        XCTAssertEqual(coordinator.history.first?.polishedText, "今天测试一下实时语音输入。")
+        XCTAssertEqual(coordinator.history.first?.wasPolished, true)
+        XCTAssertEqual(coordinator.history.first?.mode, .realtimeWS)
+    }
+
+    // MARK: - 3. Realtime WS Failure Auto-Fallback to HTTP WAV
+
+    func testRealtimeWSFailureFallsBackToHTTPWhenEnabled() async throws {
+        let deps = MockDependencies()
+        var settings = AppSettings.default
+        settings.transcriptionMode = .realtimeWS
+        settings.realtimeFallbackToHTTP = true
+        deps.settingsStore.stored = settings
+
+        deps.realtime.openError = VoiceInputError.realtimeConnectionFailed("handshake 502")
+        deps.gateway.nextResult = .success(
+            STTResult(text: "HTTP 兜底转写成功。", provider: "openai:backup", latencyMs: 210)
+        )
+
+        let coordinator = deps.makeCoordinator()
+        await coordinator.start()
+
+        await coordinator.handleHotkeyEvent(.holdStarted)
+        try await Task.sleep(for: .milliseconds(25))
+        await coordinator.handleHotkeyEvent(.holdEnded)
+
+        XCTAssertEqual(deps.gateway.transcribeCalls, 1)
+        XCTAssertEqual(
+            coordinator.hudState,
+            .success(result: .pasted, preview: "HTTP 兜底转写成功。")
+        )
+        XCTAssertEqual(coordinator.history.first?.finalText, "HTTP 兜底转写成功。")
+        XCTAssertEqual(coordinator.history.first?.mode, .batchHTTP)
+    }
+
+    // MARK: - 4. LLM Rewrite Failure Graceful Fallback
+
+    func testLLMRewriteFailureGracefullyFallsBackToRawTranscript() async throws {
+        let deps = MockDependencies()
+        var settings = AppSettings.default
+        settings.enableLLMRewrite = true
+        deps.settingsStore.stored = settings
+
+        deps.gateway.nextResult = .success(
+            STTResult(text: "原始语音识别文本", provider: "gemini:primary", latencyMs: 95)
+        )
+        deps.llm.nextRewriteResult = .failure(VoiceInputError.llmRewriteFailed("HTTP 500"))
+
+        let coordinator = deps.makeCoordinator()
+        await coordinator.start()
+
+        await coordinator.startManualRecording()
+        await coordinator.stopManualRecording()
+
+        XCTAssertEqual(deps.llm.rewriteCalls, 1)
+        XCTAssertEqual(deps.paste.deliveredTexts, ["原始语音识别文本"])
+        XCTAssertEqual(
+            coordinator.hudState,
+            .success(result: .pasted, preview: "原始语音识别文本")
+        )
+        XCTAssertEqual(coordinator.history.first?.wasPolished, false)
+        XCTAssertEqual(coordinator.history.first?.finalText, "原始语音识别文本")
+    }
+
+    // MARK: - 5. Esc Cancel Discards Audio and Returns HUD to Idle
+
+    func testEscCancelDiscardsAudioAndReturnsHUDToIdle() async throws {
+        let deps = MockDependencies()
+        var settings = AppSettings.default
+        settings.transcriptionMode = .realtimeWS
+        deps.settingsStore.stored = settings
+
+        let session = MockRealtimeSession()
+        deps.realtime.nextSession = session
+
+        let coordinator = deps.makeCoordinator()
+        await coordinator.start()
+
+        await coordinator.handleHotkeyEvent(.holdStarted)
+        try await Task.sleep(for: .milliseconds(25))
+
+        await coordinator.handleHotkeyEvent(.cancelPressed)
+
+        XCTAssertEqual(coordinator.hudState, .idle)
+        XCTAssertTrue(deps.audio.didCancel)
+        XCTAssertTrue(session.didCancel)
+        XCTAssertEqual(deps.gateway.transcribeCalls, 0)
+        XCTAssertTrue(deps.paste.deliveredTexts.isEmpty)
+        XCTAssertTrue(coordinator.history.isEmpty)
+    }
+
+    // MARK: - 6. Retry After Transient STT Error Reuses Cached Audio
+
+    func testRetryAfterTransientSTTErrorReusesCachedAudio() async throws {
+        let deps = MockDependencies()
+        deps.gateway.nextResult = .failure(VoiceInputError.networkFailure("timeout"))
+
+        let coordinator = deps.makeCoordinator()
+        await coordinator.start()
+
+        await coordinator.handleHotkeyEvent(.holdStarted)
+        await coordinator.handleHotkeyEvent(.holdEnded)
+
+        if case .error(let message, let canRetry) = coordinator.hudState {
+            XCTAssertTrue(canRetry)
+            XCTAssertTrue(message.contains("timeout"))
+        } else {
+            XCTFail("Expected .error with canRetry=true, got \(coordinator.hudState)")
+        }
+
+        let cachedBytes = coordinator.lastRetryAudio?.wavData
+        XCTAssertNotNil(cachedBytes)
+
+        // Now gateway recovers and retry reuses the cached WAV
+        deps.gateway.nextResult = .success(
+            STTResult(text: "重试成功文本", provider: "gemini:primary", latencyMs: 110)
+        )
+        await coordinator.retryLastFailed()
+
+        XCTAssertEqual(deps.gateway.transcribeCalls, 2)
+        XCTAssertEqual(deps.gateway.lastWAVData, cachedBytes)
+        XCTAssertEqual(
+            coordinator.hudState,
+            .success(result: .pasted, preview: "重试成功文本")
+        )
+        XCTAssertEqual(coordinator.history.count, 1)
+        XCTAssertEqual(coordinator.history.first?.finalText, "重试成功文本")
+    }
+}
+
+// MARK: - Swift 6 Protocol Mocks
+
+@MainActor
+private final class MockDependencies {
+    let audio = MockAudioRecordingService()
+    let hotkey = MockHotkeyMonitorService()
+    let paste = MockPasteController()
+    let gateway = MockVoiceGatewayClient()
+    let realtime = MockRealtimeTranscriptionClient()
+    let llm = MockLLMRewriteClient()
+    let keychain = InMemoryKeychainStore()
+    let settingsStore = InMemorySettingsStore()
+    let historyStore = InMemoryHistoryStore()
+
+    func makeCoordinator() -> AppCoordinator {
+        AppCoordinator(
+            audioService: audio,
+            hotkeyService: hotkey,
+            pasteController: paste,
+            gatewayClient: gateway,
+            realtimeClient: realtime,
+            llmClient: llm,
+            keychain: keychain,
+            settingsStore: settingsStore,
+            historyStore: historyStore
+        )
+    }
+}
+
+private final class MockAudioRecordingService: AudioRecordingServicing, @unchecked Sendable {
+    private let levelContinuation: AsyncStream<AudioLevelFrame>.Continuation
+    private let pcmContinuation: AsyncStream<AudioPCMChunk>.Continuation
+
+    let audioLevelStream: AsyncStream<AudioLevelFrame>
+    let pcmChunkStream: AsyncStream<AudioPCMChunk>
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    private struct State: Sendable {
+        var didCancel = false
+        var result = RecordingResult(
+            wavData: Data("RIFFtestWAVEdata".utf8),
+            duration: 1.5,
+            sampleRate: 16_000,
+            byteCount: 48_000
+        )
+    }
+
+    var didCancel: Bool {
+        lock.withLock { $0.didCancel }
+    }
+
+    init() {
+        var lvlCont: AsyncStream<AudioLevelFrame>.Continuation!
+        self.audioLevelStream = AsyncStream { lvlCont = $0 }
+        self.levelContinuation = lvlCont
+
+        var pcmCont: AsyncStream<AudioPCMChunk>.Continuation!
+        self.pcmChunkStream = AsyncStream { pcmCont = $0 }
+        self.pcmContinuation = pcmCont
+    }
+
+    func emitLevel(_ frame: AudioLevelFrame) {
+        levelContinuation.yield(frame)
+    }
+
+    func emitPCM(_ chunk: AudioPCMChunk) {
+        pcmContinuation.yield(chunk)
+    }
+
+    func availableInputDevices() async -> [AudioDeviceInfo] {
+        [AudioDeviceInfo(uid: "mock-mic", name: "Mock Mic", isDefault: true)]
+    }
+
+    func startRecording(deviceUID: String?) async throws {
+        lock.withLock { $0.didCancel = false }
+    }
+
+    func stopRecording() async throws -> RecordingResult {
+        lock.withLock { $0.result }
+    }
+
+    func cancelRecording() async {
+        lock.withLock { $0.didCancel = true }
+    }
+}
+
+private final class MockHotkeyMonitorService: HotkeyMonitoringServicing, @unchecked Sendable {
+    let eventStream: AsyncStream<HotkeyEvent>
+    private let continuation: AsyncStream<HotkeyEvent>.Continuation
+
+    init() {
+        var cont: AsyncStream<HotkeyEvent>.Continuation!
+        self.eventStream = AsyncStream { cont = $0 }
+        self.continuation = cont
+    }
+
+    func start() async throws {}
+    func stop() async {}
+    func updateConfiguration(_ settings: AppSettings) async {}
+    func currentPermissions() async -> PermissionSnapshot {
+        PermissionSnapshot(microphone: true, accessibility: true, inputMonitoring: true)
+    }
+}
+
+private final class MockPasteController: PasteControlling, @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    private struct State: Sendable {
+        var nextOutcome: DeliveryOutcome = .pasted
+        var deliveredTexts: [String] = []
+    }
+
+    var nextOutcome: DeliveryOutcome {
+        get { lock.withLock { $0.nextOutcome } }
+        set { lock.withLock { $0.nextOutcome = newValue } }
+    }
+
+    var deliveredTexts: [String] {
+        lock.withLock { $0.deliveredTexts }
+    }
+
+    func deliver(text: String, restoreClipboard: Bool) async -> DeliveryOutcome {
+        lock.withLock {
+            $0.deliveredTexts.append(text)
+            return $0.nextOutcome
+        }
+    }
+}
+
+private final class MockVoiceGatewayClient: VoiceGatewayClientProtocol, @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    private struct State: Sendable {
+        var nextResult: Result<STTResult, Error> = .success(STTResult(text: "ok", provider: nil, latencyMs: 50))
+        var transcribeCalls = 0
+        var lastWAVData: Data?
+    }
+
+    var nextResult: Result<STTResult, Error> {
+        get { lock.withLock { $0.nextResult } }
+        set { lock.withLock { $0.nextResult = newValue } }
+    }
+
+    var transcribeCalls: Int {
+        lock.withLock { $0.transcribeCalls }
+    }
+
+    var lastWAVData: Data? {
+        lock.withLock { $0.lastWAVData }
+    }
+
+    func transcribe(wavData: Data, settings: AppSettings, apiKey: String?) async throws -> STTResult {
+        let result = lock.withLock { state -> Result<STTResult, Error> in
+            state.transcribeCalls += 1
+            state.lastWAVData = wavData
+            return state.nextResult
+        }
+        return try result.get()
+    }
+
+    func testConnection(baseURL: String, apiKey: String?) async -> GatewayHealthResult {
+        GatewayHealthResult(reachable: true, statusCode: 200, detail: "ok", latencyMs: 12)
+    }
+}
+
+private final class MockRealtimeSession: RealtimeTranscriptionSessionProtocol, @unchecked Sendable {
+    let events: AsyncStream<RealtimeTranscriptEvent>
+    private let continuation: AsyncStream<RealtimeTranscriptEvent>.Continuation
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    private struct State: Sendable {
+        var receivedChunks: [Data] = []
+        var finishText: String = ""
+        var finishError: Error?
+        var didCancel = false
+    }
+
+    var receivedChunks: [Data] { lock.withLock { $0.receivedChunks } }
+    var didCancel: Bool { lock.withLock { $0.didCancel } }
+
+    var finishText: String {
+        get { lock.withLock { $0.finishText } }
+        set { lock.withLock { $0.finishText = newValue } }
+    }
+
+    var finishError: Error? {
+        get { lock.withLock { $0.finishError } }
+        set { lock.withLock { $0.finishError = newValue } }
+    }
+
+    init() {
+        var cont: AsyncStream<RealtimeTranscriptEvent>.Continuation!
+        self.events = AsyncStream { cont = $0 }
+        self.continuation = cont
+    }
+
+    func emit(_ event: RealtimeTranscriptEvent) {
+        continuation.yield(event)
+    }
+
+    func sendAudioChunk(_ pcm16Data: Data) async throws {
+        lock.withLock { $0.receivedChunks.append(pcm16Data) }
+    }
+
+    func commitAndFinish() async throws -> String {
+        let (text, err) = lock.withLock { ($0.finishText, $0.finishError) }
+        if let err { throw err }
+        return text
+    }
+
+    func cancel() async {
+        lock.withLock { $0.didCancel = true }
+        continuation.finish()
+    }
+}
+
+private final class MockRealtimeTranscriptionClient: RealtimeTranscriptionClientProtocol, @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    private struct State: Sendable {
+        var nextSession: MockRealtimeSession?
+        var openError: Error?
+    }
+
+    var nextSession: MockRealtimeSession? {
+        get { lock.withLock { $0.nextSession } }
+        set { lock.withLock { $0.nextSession = newValue } }
+    }
+
+    var openError: Error? {
+        get { lock.withLock { $0.openError } }
+        set { lock.withLock { $0.openError = newValue } }
+    }
+
+    func openSession(settings: AppSettings, apiKey: String?) async throws -> any RealtimeTranscriptionSessionProtocol {
+        let (session, err) = lock.withLock { ($0.nextSession, $0.openError) }
+        if let err { throw err }
+        return session ?? MockRealtimeSession()
+    }
+}
+
+private final class MockLLMRewriteClient: LLMRewriteClientProtocol, @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    private struct State: Sendable {
+        var nextRewriteResult: Result<String, Error> = .success("")
+        var rewriteCalls = 0
+    }
+
+    var nextRewriteResult: Result<String, Error> {
+        get { lock.withLock { $0.nextRewriteResult } }
+        set { lock.withLock { $0.nextRewriteResult = newValue } }
+    }
+
+    var rewriteCalls: Int {
+        lock.withLock { $0.rewriteCalls }
+    }
+
+    func rewrite(text: String, settings: AppSettings, apiKey: String?) async throws -> String {
+        let result = lock.withLock { state -> Result<String, Error> in
+            state.rewriteCalls += 1
+            return state.nextRewriteResult
+        }
+        return try result.get()
+    }
+
+    func testConnection(settings: AppSettings, apiKey: String?) async throws -> String {
+        "今天测试一下语音输入系统。"
+    }
+}
+
+private final class InMemoryKeychainStore: KeychainStoring, @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: [SecretKeyKind: String]())
+
+    func read(key: SecretKeyKind) throws -> String? {
+        lock.withLock { $0[key] }
+    }
+
+    func save(_ value: String, for key: SecretKeyKind) throws {
+        lock.withLock { $0[key] = value }
+    }
+
+    func delete(key: SecretKeyKind) throws {
+        lock.withLock { _ = $0.removeValue(forKey: key) }
+    }
+}
+
+private final class InMemorySettingsStore: SettingsStoring, @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: AppSettings.default)
+
+    var stored: AppSettings {
+        get { lock.withLock { $0 } }
+        set { lock.withLock { $0 = newValue } }
+    }
+
+    func load() -> AppSettings {
+        lock.withLock { $0 }
+    }
+
+    func save(_ settings: AppSettings) {
+        lock.withLock { $0 = settings }
+    }
+}
+
+private actor InMemoryHistoryStore: HistoryStoring {
+    private var entries: [TranscriptEntry] = []
+
+    func loadEntries() async throws -> [TranscriptEntry] {
+        entries
+    }
+
+    func append(_ entry: TranscriptEntry) async throws {
+        entries.insert(entry, at: 0)
+    }
+
+    func delete(id: UUID) async throws {
+        entries.removeAll { $0.id == id }
+    }
+
+    func clearAll() async throws {
+        entries.removeAll()
+    }
+}
