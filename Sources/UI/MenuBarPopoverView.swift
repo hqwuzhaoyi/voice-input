@@ -173,38 +173,12 @@ struct MenuBarPopoverView: View {
     // MARK: - Quick Controls
 
     private var quickControlsSection: some View {
-        VStack(spacing: 9) {
-            Picker("识别模式", selection: $coordinator.settings.transcriptionMode) {
-                Text("HTTP").tag(TranscriptionMode.batchHTTP)
-                Text("Realtime").tag(TranscriptionMode.realtimeWS)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(maxWidth: .infinity)
+        VStack(spacing: 8) {
+            PopoverModeControl(selection: $coordinator.settings.transcriptionMode)
 
             HStack(spacing: 8) {
-                HStack(spacing: 5) {
-                    Image(systemName: "globe")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                    Picker("语言", selection: $coordinator.settings.language) {
-                        ForEach(SpeechLanguage.allCases) { lang in
-                            Text(lang.displayName).tag(lang)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .controlSize(.small)
-                }
-
-                Spacer()
-
-                Toggle(isOn: $coordinator.settings.enableLLMRewrite) {
-                    Text("AI 润色")
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .toggleStyle(.switch)
-                .controlSize(.mini)
+                PopoverLanguageMenu(language: $coordinator.settings.language)
+                PopoverPolishToggle(isOn: $coordinator.settings.enableLLMRewrite)
             }
         }
     }
@@ -356,6 +330,172 @@ private struct PopoverIconButton: View {
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
         .help(help)
+    }
+}
+
+private struct PopoverModeControl: View {
+    @Binding var selection: TranscriptionMode
+
+    @Namespace private var thumbNamespace
+    @Environment(\.colorScheme) private var colorScheme
+
+    private let options: [(mode: TranscriptionMode, title: String)] = [
+        (.batchHTTP, "HTTP"),
+        (.realtimeWS, "Realtime")
+    ]
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.mode) { option in
+                let isSelected = selection == option.mode
+                Button {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                        selection = option.mode
+                    }
+                } label: {
+                    Text(option.title)
+                        .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? .primary : .secondary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 25)
+                        .background {
+                            if isSelected {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(colorScheme == .dark ? Color.white.opacity(0.16) : Color.white)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .strokeBorder(
+                                                Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.05),
+                                                lineWidth: 0.5
+                                            )
+                                    )
+                                    .shadow(
+                                        color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.08),
+                                        radius: 2,
+                                        x: 0,
+                                        y: 1
+                                    )
+                                    .matchedGeometryEffect(id: "modeThumb", in: thumbNamespace)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2.5)
+        .frame(height: 30)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.065))
+        )
+    }
+}
+
+private struct PopoverLanguageMenu: View {
+    @Binding var language: SpeechLanguage
+
+    @State private var isHovered = false
+
+    var body: some View {
+        ZStack {
+            HStack(spacing: 5) {
+                Image(systemName: "globe")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+
+                Text(language.displayName)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 9)
+            .allowsHitTesting(false)
+
+            Menu {
+                ForEach(SpeechLanguage.allCases) { lang in
+                    Button {
+                        language = lang
+                    } label: {
+                        HStack {
+                            Text(lang.displayName)
+                            if language == lang {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+        }
+        .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(isHovered ? VoiceInputTheme.hoverFill : VoiceInputTheme.subtleSurface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(VoiceInputTheme.hairlineBorder, lineWidth: 1)
+        )
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct PopoverPolishToggle: View {
+    @Binding var isOn: Bool
+
+    @State private var isHovered = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Button {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                isOn.toggle()
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Text("AI 润色")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(isOn ? .primary : .secondary)
+
+                Spacer(minLength: 4)
+
+                ZStack(alignment: isOn ? .trailing : .leading) {
+                    Capsule(style: .circular)
+                        .fill(isOn ? Color.primary.opacity(0.82) : Color.primary.opacity(0.16))
+                        .frame(width: 24, height: 14)
+
+                    Circle()
+                        .fill((colorScheme == .dark && isOn) ? Color.black : Color.white)
+                        .frame(width: 10, height: 10)
+                        .padding(2)
+                }
+            }
+            .padding(.horizontal, 9)
+            .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isHovered ? VoiceInputTheme.hoverFill : VoiceInputTheme.subtleSurface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(VoiceInputTheme.hairlineBorder, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }
 
