@@ -1,13 +1,12 @@
+import AppKit
 import SwiftUI
 
-/// Compact Menu Bar Popover (`~356pt` wide) for quick mode switching, gateway status,
-/// recent transcripts, and launching Settings/History.
+/// Compact Menu Bar Popover (`308pt` wide) with tactile controls and click-to-copy history rows.
 struct MenuBarPopoverView: View {
     @Bindable var coordinator: AppCoordinator
     var onOpenSettings: (() -> Void)?
 
     @Environment(\.openWindow) private var openWindow
-    @State private var showingRawForIDs: Set<UUID> = []
 
     private var isRecording: Bool {
         if case .recording = coordinator.hudState { return true }
@@ -17,152 +16,89 @@ struct MenuBarPopoverView: View {
     var body: some View {
         VStack(spacing: 0) {
             headerSection
-                .padding(.horizontal, 14)
-                .padding(.top, 14)
-                .padding(.bottom, 12)
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+                .padding(.bottom, 8)
 
             if !coordinator.permissions.allGranted {
                 permissionWarningBanner
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 10)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
             }
 
             if case .available(let release) = coordinator.updateState {
                 updateAvailableBanner(release: release)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 10)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
             }
 
             quickControlsSection
-                .padding(.horizontal, 14)
-                .padding(.bottom, 12)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
 
-            Rectangle()
-                .fill(VoiceInputTheme.hairlineBorder)
-                .frame(height: 1)
+            hairlineDivider
 
             recentTranscriptsSection
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.vertical, 4)
 
-            Rectangle()
-                .fill(VoiceInputTheme.hairlineBorder)
-                .frame(height: 1)
+            hairlineDivider
 
             footerSection
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
         }
-        .frame(width: 356)
+        .frame(width: 308)
         .background(.regularMaterial)
+    }
+
+    private var hairlineDivider: some View {
+        Rectangle()
+            .fill(VoiceInputTheme.hairlineBorder)
+            .frame(height: 1)
     }
 
     // MARK: - Header
 
     private var headerSection: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "waveform")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.primary)
-                Text("VoiceInput")
-                    .font(.system(size: 13.5, weight: .semibold))
+        HStack(spacing: 6) {
+            PopoverGatewayStatusButton(
+                isTesting: coordinator.isTestingGateway,
+                health: coordinator.gatewayHealth
+            ) {
+                Task { await coordinator.testGatewayConnection() }
             }
+            .padding(.leading, -7)
 
             Spacer(minLength: 4)
 
-            gatewayStatusPill
-
-            Text(activeTriggerLabel)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3.5)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(VoiceInputTheme.subtleSurface)
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(VoiceInputTheme.hairlineBorder, lineWidth: 1)
-                )
-        }
-    }
-
-    private var gatewayStatusPill: some View {
-        Button {
-            Task { await coordinator.testGatewayConnection() }
-        } label: {
-            HStack(spacing: 5) {
-                if coordinator.isTestingGateway {
-                    ProgressView()
-                        .controlSize(.mini)
-                } else {
-                    Circle()
-                        .fill(gatewayDotColor)
-                        .frame(width: 6.5, height: 6.5)
+            if isRecording {
+                Button {
+                    Task { await coordinator.stopManualRecording() }
+                } label: {
+                    Label("停止", systemImage: "stop.fill")
+                        .font(.system(size: 11, weight: .semibold))
                 }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+                .tint(VoiceInputTheme.danger)
 
-                Text(gatewayStatusText)
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(gatewayTextColor)
+                PopoverIconButton(systemImage: "xmark", help: "取消录音") {
+                    Task { await coordinator.cancelRecording() }
+                }
+            } else {
+                PopoverIconButton(systemImage: "mic.fill", help: "开始录音") {
+                    Task { await coordinator.startManualRecording() }
+                }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(gatewayBackgroundColor)
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(gatewayBorderColor, lineWidth: 1)
-            )
+
+            PopoverIconButton(systemImage: "gearshape", help: "设置") {
+                openSettingsTab(.general)
+            }
+            .padding(.trailing, -5)
         }
-        .buttonStyle(.plain)
-        .help("点击测试 voice-gateway 连通性")
     }
 
-    private var gatewayDotColor: Color {
-        guard let health = coordinator.gatewayHealth else { return .secondary.opacity(0.6) }
-        return health.reachable ? VoiceInputTheme.emerald : VoiceInputTheme.danger
-    }
-
-    private var gatewayStatusText: String {
-        if coordinator.isTestingGateway { return "检测中" }
-        guard let health = coordinator.gatewayHealth else { return "未检测" }
-        return health.reachable ? "已连接 · \(health.latencyMs)ms" : "离线"
-    }
-
-    private var gatewayTextColor: Color {
-        guard let health = coordinator.gatewayHealth else { return .secondary }
-        return health.reachable ? .primary : VoiceInputTheme.danger
-    }
-
-    private var gatewayBackgroundColor: Color {
-        guard let health = coordinator.gatewayHealth else { return VoiceInputTheme.subtleSurface }
-        return health.reachable
-            ? VoiceInputTheme.emerald.opacity(0.11)
-            : VoiceInputTheme.danger.opacity(0.10)
-    }
-
-    private var gatewayBorderColor: Color {
-        guard let health = coordinator.gatewayHealth else { return VoiceInputTheme.hairlineBorder }
-        return health.reachable
-            ? VoiceInputTheme.emerald.opacity(0.28)
-            : VoiceInputTheme.danger.opacity(0.28)
-    }
-
-    private var activeTriggerLabel: String {
-        if coordinator.settings.enableFnHoldToTalk {
-            return coordinator.settings.enableFnDoubleTapLock ? "Fn 长按/双击" : "Fn 长按"
-        }
-        if coordinator.settings.fallbackShortcut != .none {
-            return coordinator.settings.fallbackShortcut.displayLabel
-        }
-        return "手动触发"
-    }
-
-    // MARK: - Permission Banner
+    // MARK: - Conditional Banners
 
     private var permissionWarningBanner: some View {
         let missing = PermissionKind.allCases
@@ -170,9 +106,9 @@ struct MenuBarPopoverView: View {
             .map(\.displayName)
             .joined(separator: "、")
 
-        return HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.shield.fill")
-                .font(.system(size: 13))
+        return HStack(spacing: 7) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11.5))
                 .foregroundStyle(VoiceInputTheme.warning)
 
             Text("缺少\(missing)权限")
@@ -180,56 +116,57 @@ struct MenuBarPopoverView: View {
                 .foregroundStyle(.primary)
                 .lineLimit(1)
 
-            Spacer()
+            Spacer(minLength: 4)
 
-            Button("去授权") {
+            Button("授权") {
                 openSettingsTab(.permissions)
             }
-            .font(.system(size: 11.5, weight: .semibold))
+            .font(.system(size: 11, weight: .semibold))
             .buttonStyle(.bordered)
             .controlSize(.mini)
+            .tint(VoiceInputTheme.warning)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7.5)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6.5)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .fill(VoiceInputTheme.warning.opacity(0.10))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(VoiceInputTheme.warning.opacity(0.28), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(VoiceInputTheme.warning.opacity(0.24), lineWidth: 1)
         )
     }
 
     private func updateAvailableBanner(release: AppUpdateRelease) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 7) {
             Image(systemName: "arrow.down.circle.fill")
-                .font(.system(size: 13))
+                .font(.system(size: 11.5))
                 .foregroundStyle(Color.accentColor)
 
-            Text("发现新版本 v\(release.version.displayString)")
-                .font(.system(size: 11.5, weight: .medium))
+            Text("v\(release.version.displayString)")
+                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                 .foregroundStyle(.primary)
                 .lineLimit(1)
 
-            Spacer()
+            Spacer(minLength: 4)
 
-            Button("前往更新") {
+            Button("更新") {
                 openSettingsTab(.general)
             }
-            .font(.system(size: 11.5, weight: .semibold))
+            .font(.system(size: 11, weight: .semibold))
             .buttonStyle(.borderedProminent)
             .controlSize(.mini)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7.5)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6.5)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .fill(Color.accentColor.opacity(0.10))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.accentColor.opacity(0.25), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(0.24), lineWidth: 1)
         )
     }
 
@@ -238,14 +175,15 @@ struct MenuBarPopoverView: View {
     private var quickControlsSection: some View {
         VStack(spacing: 9) {
             Picker("识别模式", selection: $coordinator.settings.transcriptionMode) {
-                Text("标准 HTTP").tag(TranscriptionMode.batchHTTP)
-                Text("实时 Realtime").tag(TranscriptionMode.realtimeWS)
+                Text("HTTP").tag(TranscriptionMode.batchHTTP)
+                Text("Realtime").tag(TranscriptionMode.realtimeWS)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
+            .frame(maxWidth: .infinity)
 
-            HStack(spacing: 10) {
-                HStack(spacing: 6) {
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
                     Image(systemName: "globe")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
@@ -269,189 +207,66 @@ struct MenuBarPopoverView: View {
                 .controlSize(.mini)
             }
         }
-        .padding(10)
-        .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(VoiceInputTheme.subtleSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(VoiceInputTheme.hairlineBorder, lineWidth: 1)
-        )
     }
 
     // MARK: - Recent Transcripts
 
     private var recentTranscriptsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("最近转写")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-
-                Spacer()
-
-                if !coordinator.history.isEmpty {
-                    Text("\(min(coordinator.history.count, 5)) / \(coordinator.history.count)")
-                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                        .foregroundStyle(.tertiary)
-                }
-            }
-
+        Group {
             if coordinator.history.isEmpty {
                 VStack(spacing: 6) {
-                    Image(systemName: "mic.badge.plus")
-                        .font(.system(size: 18))
+                    Image(systemName: "mic")
+                        .font(.system(size: 16))
                         .foregroundStyle(.tertiary)
-                    Text("按住 Fn 说话，松开即自动粘贴")
-                        .font(.system(size: 12))
+                    Text("按住 Fn 开始说话")
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 18)
+                .padding(.vertical, 22)
             } else {
-                VStack(spacing: 6) {
-                    ForEach(Array(coordinator.history.prefix(5))) { entry in
-                        recentEntryRow(entry)
-                    }
-                }
-            }
-        }
-    }
-
-    private func recentEntryRow(_ entry: TranscriptEntry) -> some View {
-        let showRaw = showingRawForIDs.contains(entry.id)
-        let displayedText = (showRaw ? entry.rawText : entry.finalText)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Text(entry.createdAt, format: .dateTime.hour().minute())
-                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.secondary)
-
-                Text(VoiceInputFormatting.compactSeconds(entry.duration))
-                    .font(.system(size: 10.5).monospacedDigit())
-                    .foregroundStyle(.tertiary)
-
-                modeProviderBadge(for: entry)
-
-                Spacer(minLength: 4)
-
-                if entry.wasPolished {
-                    Button {
-                        if showRaw {
-                            showingRawForIDs.remove(entry.id)
-                        } else {
-                            showingRawForIDs.insert(entry.id)
-                        }
-                    } label: {
-                        Text(showRaw ? "原文" : "润色")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(showRaw ? Color.secondary : Color.accentColor)
+                let recentEntries = Array(coordinator.history.prefix(4))
+                VStack(spacing: 0) {
+                    ForEach(Array(recentEntries.enumerated()), id: \.element.id) { index, entry in
+                        PopoverTranscriptRow(entry: entry)
                             .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(showRaw ? VoiceInputTheme.subtleSurface : Color.accentColor.opacity(0.12))
-                            )
+
+                        if index < recentEntries.count - 1 {
+                            Rectangle()
+                                .fill(VoiceInputTheme.hairlineBorder)
+                                .frame(height: 1)
+                                .padding(.horizontal, 12)
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .help("切换查看原文 / 润色结果")
                 }
-
-                CopyFeedbackButton(textToCopy: displayedText, compact: true)
             }
-
-            Text(displayedText)
-                .font(.system(size: 12))
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 7.5)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(VoiceInputTheme.subtleSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(VoiceInputTheme.hairlineBorder, lineWidth: 1)
-        )
     }
 
-    private func modeProviderBadge(for entry: TranscriptEntry) -> some View {
-        let modeText = entry.mode == .realtimeWS ? "Realtime" : "HTTP"
-        let label: String = if let provider = entry.provider, !provider.isEmpty {
-            "\(modeText) · \(provider)"
-        } else {
-            modeText
-        }
-
-        return Text(label)
-            .font(.system(size: 10, weight: .medium))
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .padding(.horizontal, 5.5)
-            .padding(.vertical, 2)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(Color.primary.opacity(0.05))
-            )
-    }
-
-    // MARK: - Footer
+    // MARK: - Footer Menu
 
     private var footerSection: some View {
-        HStack(spacing: 8) {
-            if isRecording {
-                Button {
-                    Task { await coordinator.stopManualRecording() }
-                } label: {
-                    Label("停止录音", systemImage: "stop.circle.fill")
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .tint(VoiceInputTheme.danger)
-
-                Button {
-                    Task { await coordinator.cancelRecording() }
-                } label: {
-                    Text("取消")
-                        .font(.system(size: 12))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            } else {
-                Button {
-                    Task { await coordinator.startManualRecording() }
-                } label: {
-                    Label("测试录音", systemImage: "mic.fill")
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+        VStack(spacing: 1) {
+            PopoverMenuRow(
+                title: "历史记录…",
+                trailingText: coordinator.history.isEmpty ? nil : "\(coordinator.history.count)"
+            ) {
+                openSettingsTab(.history)
             }
 
-            Spacer()
-
-            Button("设置与历史…") {
+            PopoverMenuRow(title: "设置…", trailingText: "⌘,") {
                 openSettingsTab(.general)
             }
-            .buttonStyle(.plain)
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(.primary)
 
-            Button {
+            Rectangle()
+                .fill(VoiceInputTheme.hairlineBorder)
+                .frame(height: 1)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+
+            PopoverMenuRow(title: "退出", trailingText: "⌘Q", isMuted: true) {
                 NSApplication.shared.terminate(nil)
-            } label: {
-                Text("退出")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
             }
-            .buttonStyle(.plain)
         }
     }
 
@@ -463,5 +278,208 @@ struct MenuBarPopoverView: View {
             openWindow(id: "settings")
             NSApplication.shared.activate(ignoringOtherApps: true)
         }
+    }
+}
+
+// MARK: - Popover Subviews
+
+private struct PopoverGatewayStatusButton: View {
+    let isTesting: Bool
+    let health: GatewayHealthResult?
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    private var dotColor: Color {
+        guard let health else { return .secondary.opacity(0.6) }
+        return health.reachable ? VoiceInputTheme.emerald : VoiceInputTheme.danger
+    }
+
+    private var statusText: String {
+        if isTesting { return "检测中" }
+        guard let health else { return "未连接" }
+        return health.reachable ? "\(health.latencyMs)ms" : "离线"
+    }
+
+    private var textColor: Color {
+        guard let health else { return .secondary }
+        return health.reachable ? .primary : VoiceInputTheme.danger
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if isTesting {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 7, height: 7)
+                }
+
+                Text(statusText)
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(textColor)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(
+                Capsule(style: .circular)
+                    .fill(isHovered ? VoiceInputTheme.hoverFill : .clear)
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help("测试网关连接")
+    }
+}
+
+private struct PopoverIconButton: View {
+    let systemImage: String
+    let help: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(isHovered ? .primary : .secondary)
+                .frame(width: 26, height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isHovered ? VoiceInputTheme.hoverFill : .clear)
+                )
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(help)
+    }
+}
+
+private struct PopoverTranscriptRow: View {
+    let entry: TranscriptEntry
+
+    @State private var isHovered = false
+    @State private var showRaw = false
+    @State private var copied = false
+    @State private var resetTask: Task<Void, Never>?
+
+    private var displayedText: String {
+        (showRaw ? entry.rawText : entry.finalText)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 6) {
+            Button(action: copyRowText) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(displayedText)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .lineSpacing(1.5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    HStack(spacing: 4) {
+                        Text(entry.createdAt, format: .dateTime.hour().minute())
+                        Text("·")
+                        Text(VoiceInputFormatting.compactSeconds(entry.duration))
+                    }
+                    .font(.system(size: 10.5).monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            VStack(alignment: .trailing, spacing: 4) {
+                if copied {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(VoiceInputTheme.emerald)
+                } else if isHovered {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                }
+
+                if entry.wasPolished && (isHovered || showRaw) {
+                    Button {
+                        showRaw.toggle()
+                    } label: {
+                        Text(showRaw ? "原文" : "润色")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(showRaw ? Color.secondary : Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                    .help("切换查看原文 / 润色结果")
+                }
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(isHovered ? VoiceInputTheme.hoverFill : .clear)
+        )
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
+        .onDisappear { resetTask?.cancel() }
+    }
+
+    private func copyRowText() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(displayedText, forType: .string)
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+            copied = true
+        }
+        resetTask?.cancel()
+        resetTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.2)) {
+                copied = false
+            }
+        }
+    }
+}
+
+private struct PopoverMenuRow: View {
+    let title: String
+    var trailingText: String?
+    var isMuted: Bool = false
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(isMuted ? .secondary : .primary)
+
+                Spacer()
+
+                if let trailingText {
+                    Text(trailingText)
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5.5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(isHovered ? VoiceInputTheme.hoverFill : .clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }

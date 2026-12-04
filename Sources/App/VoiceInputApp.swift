@@ -17,7 +17,7 @@ struct VoiceInputApp: App {
         Window("VoiceInput 设置", id: "settings") {
             SettingsWindowView(coordinator: appDelegate.coordinator)
         }
-        .defaultSize(width: 780, height: 540)
+        .defaultSize(width: 680, height: 500)
         .windowResizability(.contentSize)
     }
 
@@ -161,7 +161,7 @@ final class VoiceInputAppDelegate: NSObject, NSApplicationDelegate {
             let view = SettingsWindowView(coordinator: coordinator)
             presentPreviewWindow(
                 title: "VoiceInput 设置",
-                size: NSSize(width: 780, height: 540),
+                size: NSSize(width: 680, height: 500),
                 rootView: view
             )
 
@@ -169,7 +169,7 @@ final class VoiceInputAppDelegate: NSObject, NSApplicationDelegate {
             let view = MenuBarPopoverView(coordinator: coordinator)
             presentPreviewWindow(
                 title: "VoiceInput",
-                size: NSSize(width: 356, height: 520),
+                size: NSSize(width: 308, height: 420),
                 rootView: view
             )
 

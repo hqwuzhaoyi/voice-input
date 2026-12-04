@@ -2,19 +2,44 @@ import AppKit
 import Carbon.HIToolbox
 import SwiftUI
 
-/// Native macOS Settings & History window (`780 × 540`) with 5 sidebar sections.
+/// Native macOS Settings & History window (`680 × 500`) with 4 primary sidebar items
+/// and a bottom status entry for Permissions & Diagnostics.
 struct SettingsWindowView: View {
     @Bindable var coordinator: AppCoordinator
 
     var body: some View {
         NavigationSplitView {
-            List(SettingsTab.allCases, selection: $coordinator.selectedSettingsTab) { tab in
-                Label(tab.title, systemImage: tab.systemImage)
-                    .font(.system(size: 13))
-                    .tag(tab)
+            VStack(spacing: 2) {
+                ForEach(SettingsTab.primaryTabs) { tab in
+                    SidebarTabButton(
+                        tab: tab,
+                        isSelected: coordinator.selectedSettingsTab == tab
+                    ) {
+                        coordinator.selectedSettingsTab = tab
+                    }
+                }
+
+                Spacer()
             }
-            .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 176, ideal: 192, max: 215)
+            .padding(8)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    Rectangle()
+                        .fill(VoiceInputTheme.hairlineBorder)
+                        .frame(height: 1)
+
+                    SidebarStatusButton(
+                        permissions: coordinator.permissions,
+                        hotkeyEngineRunning: coordinator.hotkeyEngineRunning,
+                        version: coordinator.currentAppVersion,
+                        isSelected: coordinator.selectedSettingsTab == .permissions
+                    ) {
+                        coordinator.selectedSettingsTab = .permissions
+                    }
+                    .padding(8)
+                }
+            }
+            .navigationSplitViewColumnWidth(min: 150, ideal: 164, max: 184)
         } detail: {
             Group {
                 switch coordinator.selectedSettingsTab {
@@ -32,11 +57,119 @@ struct SettingsWindowView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .frame(minWidth: 780, idealWidth: 780, minHeight: 540, idealHeight: 540)
+        .frame(minWidth: 660, idealWidth: 680, minHeight: 480, idealHeight: 500)
     }
 }
 
-// MARK: - 1. General & Triggers
+private struct SidebarTabButton: View {
+    let tab: SettingsTab
+    let isSelected: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: tab.systemImage)
+                    .symbolRenderingMode(.monochrome)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.primary.opacity(0.62))
+                    .frame(width: 18)
+
+                Text(tab.title)
+                    .font(.system(size: 13, weight: isSelected ? .medium : .regular))
+                    .foregroundStyle(.primary)
+
+                Spacer()
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(
+                        isSelected
+                            ? Color.accentColor.opacity(0.14)
+                            : (isHovered ? VoiceInputTheme.hoverFill : .clear)
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct SidebarStatusButton: View {
+    let permissions: PermissionSnapshot
+    let hotkeyEngineRunning: Bool
+    let version: String
+    let isSelected: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    private var missingCount: Int {
+        PermissionKind.allCases.filter { !permissions[$0] }.count
+    }
+
+    private var isHealthy: Bool {
+        permissions.allGranted && hotkeyEngineRunning
+    }
+
+    private var dotColor: Color {
+        permissions.allGranted
+            ? (isHealthy ? VoiceInputTheme.emerald : VoiceInputTheme.warning)
+            : VoiceInputTheme.warning
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 7, height: 7)
+
+                if permissions.allGranted {
+                    Text("就绪")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary)
+
+                    Spacer(minLength: 4)
+
+                    Text("v\(version)")
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                } else {
+                    Text("缺 \(missingCount) 项权限")
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(VoiceInputTheme.warning)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(
+                        isSelected
+                            ? Color.accentColor.opacity(0.14)
+                            : (isHovered ? VoiceInputTheme.hoverFill : .clear)
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help("权限与诊断")
+    }
+}
+
+// MARK: - 1. General (常规)
 
 private struct GeneralSettingsTab: View {
     @Bindable var coordinator: AppCoordinator
@@ -71,36 +204,26 @@ private struct GeneralSettingsTab: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                tabHeader(
-                    title: "通用与触发",
-                    subtitle: "配置 Fn 快捷键、备用热键、音频输入设备与粘贴行为"
-                )
-
-                SettingsSectionCard(title: "快捷键触发") {
-                    SettingsRow(
-                        title: "按住 Fn / Globe 键说话",
-                        subtitle: "长按开始录音，松开自动停止并粘贴到当前光标"
-                    ) {
+                SettingsGroup(title: "触发") {
+                    SettingsRow(title: "按住 Fn / Globe 说话") {
                         Toggle("", isOn: $coordinator.settings.enableFnHoldToTalk)
                             .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
                     }
 
-                    Divider()
+                    InsetDivider()
 
-                    SettingsRow(
-                        title: "双击 Fn 锁定免提录音",
-                        subtitle: "快速连按两次 Fn 进入免提状态，再次短按完成"
-                    ) {
+                    SettingsRow(title: "双击 Fn 锁定免提") {
                         Toggle("", isOn: $coordinator.settings.enableFnDoubleTapLock)
                             .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
                     }
 
-                    Divider()
+                    InsetDivider()
 
-                    SettingsRow(
-                        title: "备用快捷键",
-                        subtitle: "适合外接无 Fn 键盘或希望保留系统 Fn 的场景"
-                    ) {
+                    SettingsRow(title: "备用快捷键") {
                         HStack(spacing: 8) {
                             Picker("备用快捷键", selection: Binding(
                                 get: { selectedFallbackPreset },
@@ -129,7 +252,7 @@ private struct GeneralSettingsTab: View {
                                 }
                             }
                             .labelsHidden()
-                            .frame(width: 150)
+                            .frame(width: 145)
 
                             if case .keyCombo = coordinator.settings.fallbackShortcut {
                                 ShortcutRecorderButton(shortcut: $coordinator.settings.fallbackShortcut)
@@ -138,12 +261,9 @@ private struct GeneralSettingsTab: View {
                     }
 
                     if coordinator.settings.fallbackShortcut != .none {
-                        Divider()
+                        InsetDivider()
 
-                        SettingsRow(
-                            title: "备用键触发方式",
-                            subtitle: "选择按住说话或按一下切换开关"
-                        ) {
+                        SettingsRow(title: "备用触发方式") {
                             Picker("备用触发方式", selection: $coordinator.settings.fallbackMode) {
                                 ForEach(FallbackTriggerMode.allCases) { mode in
                                     Text(mode.displayName).tag(mode)
@@ -151,113 +271,103 @@ private struct GeneralSettingsTab: View {
                             }
                             .pickerStyle(.segmented)
                             .labelsHidden()
-                            .frame(width: 200)
+                            .frame(width: 180)
                         }
                     }
                 }
 
-                SettingsSectionCard(title: "音频与界面") {
-                    SettingsRow(
-                        title: "输入麦克风",
-                        subtitle: "切换采集设备或使用系统默认输入"
-                    ) {
-                        HStack(spacing: 8) {
-                            Picker("输入麦克风", selection: $coordinator.settings.selectedInputDeviceUID) {
-                                Text("跟随系统默认").tag(String?.none)
+                SettingsGroup(title: "输入与界面") {
+                    SettingsRow(title: "麦克风") {
+                        HStack(spacing: 6) {
+                            Picker("麦克风", selection: $coordinator.settings.selectedInputDeviceUID) {
+                                Text("系统默认").tag(String?.none)
                                 ForEach(coordinator.availableDevices) { device in
                                     Text(device.isDefault ? "\(device.name) (默认)" : device.name)
                                         .tag(Optional(device.uid))
                                 }
                             }
                             .labelsHidden()
-                            .frame(width: 220)
+                            .frame(width: 205)
 
                             Button {
                                 Task { await coordinator.refreshDevices() }
                             } label: {
                                 Image(systemName: "arrow.clockwise")
-                                    .font(.system(size: 12, weight: .medium))
+                                    .font(.system(size: 11.5, weight: .medium))
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                            .help("刷新音频设备列表")
+                            .help("刷新麦克风列表")
                         }
                     }
 
-                    Divider()
+                    InsetDivider()
 
-                    SettingsRow(
-                        title: "悬浮状态胶囊位置",
-                        subtitle: "录音与识别状态提示条在当前屏幕上的锚点"
-                    ) {
-                        Picker("HUD 位置", selection: $coordinator.settings.hudPosition) {
-                            ForEach(HUDPosition.allCases) { pos in
-                                Text(pos.displayName).tag(pos)
-                            }
+                    SettingsRow(title: "悬浮条位置") {
+                        Picker("悬浮条位置", selection: $coordinator.settings.hudPosition) {
+                            Text("底部").tag(HUDPosition.bottomCenter)
+                            Text("顶部").tag(HUDPosition.topCenter)
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
-                        .frame(width: 220)
+                        .frame(width: 136)
                     }
 
-                    Divider()
+                    InsetDivider()
 
-                    SettingsRow(
-                        title: "粘贴后恢复原剪贴板",
-                        subtitle: "自动还原触发 Cmd+V 前剪贴板里的原始内容"
-                    ) {
+                    SettingsRow(title: "粘贴后恢复剪贴板") {
                         Toggle("", isOn: $coordinator.settings.restoreClipboardAfterPaste)
                             .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
                     }
 
-                    Divider()
+                    InsetDivider()
 
-                    SettingsRow(
-                        title: "提示音效",
-                        subtitle: "开始录音、完成粘贴与出错时播放轻柔系统提示音"
-                    ) {
+                    SettingsRow(title: "提示音") {
                         Toggle("", isOn: $coordinator.settings.playSoundEffects)
                             .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
                     }
 
-                    Divider()
+                    InsetDivider()
 
-                    SettingsRow(
-                        title: "开机自动启动",
-                        subtitle: "登录 macOS 后在菜单栏后台待命"
-                    ) {
+                    SettingsRow(title: "登录时启动") {
                         Toggle("", isOn: $coordinator.settings.launchAtLogin)
                             .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
                     }
                 }
 
-                SoftwareUpdateCard(coordinator: coordinator)
+                SoftwareUpdateGroup(coordinator: coordinator)
             }
-            .padding(24)
+            .padding(20)
         }
     }
 }
 
-// MARK: - Software Update Card
-
-private struct SoftwareUpdateCard: View {
+private struct SoftwareUpdateGroup: View {
     @Bindable var coordinator: AppCoordinator
 
     var body: some View {
-        SettingsSectionCard(title: "软件更新") {
+        SettingsGroup(title: "更新") {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2.5) {
-                        Text("当前版本 v\(coordinator.currentAppVersion)")
+                HStack(alignment: .center, spacing: 10) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("v\(coordinator.currentAppVersion)")
                             .font(.system(size: 13, weight: .medium).monospacedDigit())
 
-                        Text(statusSubtitle)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(statusColor)
-                            .fixedSize(horizontal: false, vertical: true)
+                        if let statusText = nonIdleStatusText {
+                            Text(statusText)
+                                .font(.system(size: 11.5).monospacedDigit())
+                                .foregroundStyle(statusColor)
+                                .lineLimit(1)
+                        }
                     }
 
-                    Spacer(minLength: 12)
+                    Spacer(minLength: 10)
 
                     actionControls
                 }
@@ -267,9 +377,9 @@ private struct SoftwareUpdateCard: View {
                         ProgressView(value: progress)
                             .progressViewStyle(.linear)
                         Text("\(Int((progress * 100).rounded()))%")
-                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                            .font(.system(size: 11, weight: .medium).monospacedDigit())
                             .foregroundStyle(.secondary)
-                            .frame(width: 38, alignment: .trailing)
+                            .frame(width: 36, alignment: .trailing)
                     }
                 }
 
@@ -277,11 +387,11 @@ private struct SoftwareUpdateCard: View {
                    !release.releaseNotes.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("v\(release.version.displayString) 更新说明")
-                                .font(.system(size: 11.5, weight: .semibold))
+                            Text("v\(release.version.displayString)")
+                                .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Button("在 GitHub 查看") {
+                            Button("GitHub") {
                                 NSWorkspace.shared.open(release.htmlURL)
                             }
                             .buttonStyle(.link)
@@ -291,51 +401,50 @@ private struct SoftwareUpdateCard: View {
                         Text(release.releaseNotes)
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
-                            .lineLimit(5)
+                            .lineLimit(4)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .padding(10)
                     .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(VoiceInputTheme.subtleSurface)
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color(nsColor: .textBackgroundColor))
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
                             .strokeBorder(VoiceInputTheme.hairlineBorder, lineWidth: 1)
                     )
                 }
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
 
-            Divider()
+            InsetDivider()
 
-            SettingsRow(
-                title: "启动时自动检查更新",
-                subtitle: "定期从 GitHub Releases 检测 VoiceInput 新版本"
-            ) {
+            SettingsRow(title: "自动检查更新") {
                 Toggle("", isOn: $coordinator.settings.autoCheckForUpdates)
                     .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
             }
         }
     }
 
-    private var statusSubtitle: String {
+    private var nonIdleStatusText: String? {
         switch coordinator.updateState {
         case .idle:
-            return "从 GitHub Releases 检查并一键安装最新版本"
+            return nil
         case .checking:
-            return "正在检查 GitHub Release…"
+            return "检查中…"
         case .upToDate(let checkedAt):
             let formatted = checkedAt.formatted(date: .omitted, time: .shortened)
-            return "已是最新版本（\(formatted) 已检查）"
+            return "已是最新 · \(formatted)"
         case .available(let release):
             let sizeMB = Double(release.assetSizeBytes) / (1024 * 1024)
-            let sizeText = release.assetSizeBytes > 0
-                ? String(format: " · %.1f MB", sizeMB)
-                : ""
-            return "发现新版本 v\(release.version.displayString)\(sizeText)"
+            let sizeText = release.assetSizeBytes > 0 ? String(format: " · %.1f MB", sizeMB) : ""
+            return "新版本 v\(release.version.displayString)\(sizeText)"
         case .downloading(let release, _):
-            return "正在下载 v\(release.version.displayString)…"
+            return "下载 v\(release.version.displayString)…"
         case .installing(_, let stage):
             return stage
         case .failed(let message, _):
@@ -367,23 +476,18 @@ private struct SoftwareUpdateCard: View {
             .controlSize(.small)
 
         case .checking:
-            HStack(spacing: 6) {
-                ProgressView()
-                    .controlSize(.small)
-                Text("检查中")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-            }
+            ProgressView()
+                .controlSize(.small)
 
         case .available:
-            HStack(spacing: 8) {
-                Button("重新检查") {
+            HStack(spacing: 6) {
+                Button("重检") {
                     Task { await coordinator.checkForUpdates(userInitiated: true) }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
-                Button("下载并更新") {
+                Button("下载更新") {
                     coordinator.installAvailableUpdate()
                 }
                 .buttonStyle(.borderedProminent)
@@ -402,7 +506,7 @@ private struct SoftwareUpdateCard: View {
                 .controlSize(.small)
 
         case .failed(_, let releaseURL):
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 if let releaseURL {
                     Button("前往下载") {
                         NSWorkspace.shared.open(releaseURL)
@@ -421,7 +525,7 @@ private struct SoftwareUpdateCard: View {
     }
 }
 
-// MARK: - 2. Gateway & Models
+// MARK: - 2. Gateway & Recognition (服务)
 
 private struct GatewaySettingsTab: View {
     @Bindable var coordinator: AppCoordinator
@@ -444,35 +548,25 @@ private struct GatewaySettingsTab: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                tabHeader(
-                    title: "网关与模型",
-                    subtitle: "连接 voice-gateway，切换标准 HTTP 与实时 Realtime WebSocket 模式"
-                )
-
-                SettingsSectionCard(title: "voice-gateway 服务") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("服务地址")
-                            .font(.system(size: 13, weight: .medium))
-
+                SettingsGroup(title: "voice-gateway") {
+                    SettingsRow(title: "服务地址") {
                         TextField("http://127.0.0.1:8091", text: $coordinator.settings.gatewayBaseURL)
                             .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 13, design: .monospaced))
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .frame(width: 260)
                     }
 
-                    Divider()
+                    InsetDivider()
 
-                    SettingsRow(
-                        title: "Gateway API Key",
-                        subtitle: "安全保存在 macOS 钥匙串中（网关无鉴权时可留空）"
-                    ) {
-                        SecureField("sk-vg-...", text: $coordinator.gatewayAPIKey)
+                    SettingsRow(title: "API Key") {
+                        SecureField("可选 · 保存在钥匙串", text: $coordinator.gatewayAPIKey)
                             .textFieldStyle(.roundedBorder)
-                            .frame(width: 240)
+                            .frame(width: 260)
                     }
 
-                    Divider()
+                    InsetDivider()
 
-                    HStack(spacing: 12) {
+                    HStack(spacing: 10) {
                         GatewayTestButton(
                             isTesting: coordinator.isTestingGateway,
                             health: coordinator.gatewayHealth
@@ -480,86 +574,76 @@ private struct GatewaySettingsTab: View {
                             Task { await coordinator.testGatewayConnection() }
                         }
 
-                        if let health = coordinator.gatewayHealth {
+                        if let health = coordinator.gatewayHealth, !health.reachable {
                             Text(health.detail)
-                                .font(.system(size: 12))
-                                .foregroundStyle(health.reachable ? .secondary : VoiceInputTheme.danger)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(VoiceInputTheme.danger)
                                 .lineLimit(2)
-                        } else {
-                            Text("探测 /healthz 与密钥有效性")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
                         }
 
                         Spacer()
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
                 }
 
-                SettingsSectionCard(title: "识别模式与模型") {
-                    SettingsRow(
-                        title: "转录模式",
-                        subtitle: "Realtime 模式通过 WebSocket 实时流式上屏，延迟更低"
-                    ) {
-                        Picker("转录模式", selection: $coordinator.settings.transcriptionMode) {
-                            ForEach(TranscriptionMode.allCases) { mode in
-                                Text(mode.displayName).tag(mode)
-                            }
+                SettingsGroup(title: "识别") {
+                    SettingsRow(title: "模式") {
+                        Picker("模式", selection: $coordinator.settings.transcriptionMode) {
+                            Text("HTTP").tag(TranscriptionMode.batchHTTP)
+                            Text("Realtime").tag(TranscriptionMode.realtimeWS)
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
-                        .frame(width: 280)
+                        .frame(width: 180)
                     }
 
-                    Divider()
+                    InsetDivider()
 
-                    ModelSelectorRow(
-                        title: "标准 HTTP 模型",
-                        subtitle: "用于 /v1/audio/transcriptions（也是 Realtime 降级模型）",
-                        selectedModel: $coordinator.settings.sttModel,
-                        presets: Self.httpPresets
-                    )
-
-                    Divider()
-
-                    ModelSelectorRow(
-                        title: "Realtime 流式模型",
-                        subtitle: "用于 GET /v1/realtime WebSocket 会话",
-                        selectedModel: $coordinator.settings.realtimeModel,
-                        presets: Self.realtimePresets
-                    )
-
-                    Divider()
-
-                    SettingsRow(
-                        title: "Realtime 失败时自动回退 HTTP",
-                        subtitle: "WebSocket 连接异常或返回空文本时使用本地 WAV 重传"
-                    ) {
-                        Toggle("", isOn: $coordinator.settings.realtimeFallbackToHTTP)
-                            .labelsHidden()
-                    }
-
-                    Divider()
-
-                    SettingsRow(
-                        title: "默认识别语言",
-                        subtitle: "自动识别适合中英混说；固定语种可略微提升专有词准确率"
-                    ) {
-                        Picker("默认语言", selection: $coordinator.settings.language) {
+                    SettingsRow(title: "语言") {
+                        Picker("语言", selection: $coordinator.settings.language) {
                             ForEach(SpeechLanguage.allCases) { lang in
                                 Text(lang.displayName).tag(lang)
                             }
                         }
                         .labelsHidden()
-                        .frame(width: 150)
+                        .frame(width: 140)
+                    }
+
+                    InsetDivider()
+
+                    ModelSelectorRow(
+                        title: "HTTP 模型",
+                        selectedModel: $coordinator.settings.sttModel,
+                        presets: Self.httpPresets
+                    )
+
+                    InsetDivider()
+
+                    ModelSelectorRow(
+                        title: "Realtime 模型",
+                        selectedModel: $coordinator.settings.realtimeModel,
+                        presets: Self.realtimePresets
+                    )
+
+                    if coordinator.settings.transcriptionMode == .realtimeWS {
+                        InsetDivider()
+
+                        SettingsRow(title: "失败时回退 HTTP") {
+                            Toggle("", isOn: $coordinator.settings.realtimeFallbackToHTTP)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                        }
                     }
                 }
             }
-            .padding(24)
+            .padding(20)
         }
     }
 }
 
-// MARK: - 3. Vocabulary & AI Rewrite
+// MARK: - 3. Vocabulary & AI Rewrite (润色)
 
 private struct VocabularyAndLLMTab: View {
     @Bindable var coordinator: AppCoordinator
@@ -571,15 +655,10 @@ private struct VocabularyAndLLMTab: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                tabHeader(
-                    title: "词库与 AI 润色",
-                    subtitle: "注入高频专有名词提升识别准确率，并配置可选外部 LLM 二次排版"
-                )
-
-                SettingsSectionCard(title: "自定义词库与提示词") {
+                SettingsGroup(title: "词库") {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 8) {
-                            TextField("输入专有名词或人名，例如 voice-gateway", text: $newTerm)
+                            TextField("添加专有名词，回车确认", text: $newTerm)
                                 .textFieldStyle(.roundedBorder)
                                 .onSubmit { addSingleTerm() }
 
@@ -587,22 +666,21 @@ private struct VocabularyAndLLMTab: View {
                                 addSingleTerm()
                             }
                             .buttonStyle(.bordered)
+                            .controlSize(.small)
                             .disabled(newTerm.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                            Button("批量添加") {
+                            Button("批量") {
                                 showBatchSheet.toggle()
                             }
                             .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
 
                         if showBatchSheet {
                             VStack(alignment: .leading, spacing: 6) {
-                                Text("每行一个词，或使用逗号 / 顿号分隔：")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(.secondary)
                                 TextEditor(text: $batchInput)
                                     .font(.system(size: 12.5))
-                                    .frame(height: 76)
+                                    .frame(height: 68)
                                     .padding(4)
                                     .background(
                                         RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -612,8 +690,14 @@ private struct VocabularyAndLLMTab: View {
                                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                                             .strokeBorder(VoiceInputTheme.hairlineBorder, lineWidth: 1)
                                     )
+
                                 HStack {
+                                    Text("换行或逗号分隔")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.tertiary)
+
                                     Spacer()
+
                                     Button("取消") {
                                         showBatchSheet = false
                                         batchInput = ""
@@ -621,127 +705,115 @@ private struct VocabularyAndLLMTab: View {
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
 
-                                    Button("导入词条") {
+                                    Button("导入") {
                                         addBatchTerms()
                                     }
                                     .buttonStyle(.borderedProminent)
                                     .controlSize(.small)
                                 }
                             }
-                            .padding(.top, 2)
-                        }
-
-                        if coordinator.settings.customVocabulary.isEmpty {
-                            Text("暂无词条。添加团队术语、项目代号或常用英文词后，会自动拼接到 STT prompt。")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
-                                .padding(.vertical, 4)
-                        } else {
-                            ChipFlowLayout(spacing: 6) {
-                                ForEach(coordinator.settings.customVocabulary, id: \.self) { term in
-                                    HStack(spacing: 5) {
-                                        Text(term)
-                                            .font(.system(size: 12, weight: .medium))
-                                        Button {
-                                            coordinator.settings.customVocabulary.removeAll { $0 == term }
-                                        } label: {
-                                            Image(systemName: "xmark")
-                                                .font(.system(size: 9.5, weight: .bold))
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 4.5)
-                                    .background(
-                                        Capsule(style: .continuous)
-                                            .fill(VoiceInputTheme.subtleSurface)
-                                    )
-                                    .overlay(
-                                        Capsule(style: .continuous)
-                                            .strokeBorder(VoiceInputTheme.hairlineBorder, lineWidth: 1)
-                                    )
-                                }
-                            }
                         }
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
 
-                    Divider()
+                    if !coordinator.settings.customVocabulary.isEmpty {
+                        InsetDivider()
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("STT 附加提示语（Prompt Suffix）")
-                            .font(.system(size: 13, weight: .medium))
-                        TextField("例如：使用简体中文标点，保留英文技术术语大小写。", text: $coordinator.settings.sttPromptSuffix)
+                        ChipFlowLayout(spacing: 6) {
+                            ForEach(coordinator.settings.customVocabulary, id: \.self) { term in
+                                HStack(spacing: 5) {
+                                    Text(term)
+                                        .font(.system(size: 12, weight: .medium))
+                                    Button {
+                                        coordinator.settings.customVocabulary.removeAll { $0 == term }
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 9, weight: .bold))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Capsule(style: .circular)
+                                        .fill(Color(nsColor: .controlBackgroundColor))
+                                )
+                                .overlay(
+                                    Capsule(style: .circular)
+                                        .strokeBorder(VoiceInputTheme.hairlineBorder, lineWidth: 1)
+                                )
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                    }
+
+                    InsetDivider()
+
+                    SettingsRow(title: "附加提示") {
+                        TextField("可选 · 如保留英文术语大小写", text: $coordinator.settings.sttPromptSuffix)
                             .textFieldStyle(.roundedBorder)
+                            .frame(width: 260)
                     }
                 }
 
-                SettingsSectionCard(title: "外部 LLM 智能润色（可选）") {
-                    SettingsRow(
-                        title: "启用 AI 文本润色",
-                        subtitle: "转写完成后调用 OpenAI 兼容接口整理标点与口头禅；失败自动保留原文"
-                    ) {
+                SettingsGroup(title: "AI 润色") {
+                    SettingsRow(title: "启用 AI 润色") {
                         Toggle("", isOn: $coordinator.settings.enableLLMRewrite)
                             .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
                     }
 
-                    Divider()
+                    if coordinator.settings.enableLLMRewrite {
+                        InsetDivider()
 
-                    SettingsRow(
-                        title: "LLM Base URL",
-                        subtitle: "兼容 OpenAI /v1/chat/completions 格式"
-                    ) {
-                        TextField("https://api.openai.com/v1", text: $coordinator.settings.llmBaseURL)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 12.5, design: .monospaced))
-                            .frame(width: 260)
-                    }
+                        SettingsRow(title: "Base URL") {
+                            TextField("https://api.openai.com/v1", text: $coordinator.settings.llmBaseURL)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12.5, design: .monospaced))
+                                .frame(width: 250)
+                        }
 
-                    Divider()
+                        InsetDivider()
 
-                    SettingsRow(
-                        title: "LLM API Key",
-                        subtitle: "保存在 macOS 钥匙串"
-                    ) {
-                        SecureField("sk-...", text: $coordinator.llmAPIKey)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 260)
-                    }
+                        SettingsRow(title: "API Key") {
+                            SecureField("sk-... · 钥匙串", text: $coordinator.llmAPIKey)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 250)
+                        }
 
-                    Divider()
+                        InsetDivider()
 
-                    SettingsRow(
-                        title: "LLM 模型名称",
-                        subtitle: "推荐使用响应迅速的轻量模型"
-                    ) {
-                        TextField("gpt-4o-mini", text: $coordinator.settings.llmModel)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 12.5, design: .monospaced))
-                            .frame(width: 200)
-                    }
+                        SettingsRow(title: "模型") {
+                            TextField("gpt-4o-mini", text: $coordinator.settings.llmModel)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12.5, design: .monospaced))
+                                .frame(width: 200)
+                        }
 
-                    Divider()
+                        InsetDivider()
 
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("润色风格预设")
-                                .font(.system(size: 13, weight: .medium))
-                            Spacer()
-                            Picker("润色预设", selection: $coordinator.settings.llmPreset) {
-                                Text("轻度润色").tag(LLMRewritePreset.lightClean)
-                                Text("精简书面").tag(LLMRewritePreset.conciseWritten)
+                        SettingsRow(title: "风格") {
+                            Picker("风格", selection: $coordinator.settings.llmPreset) {
+                                Text("轻度").tag(LLMRewritePreset.lightClean)
+                                Text("书面").tag(LLMRewritePreset.conciseWritten)
                                 Text("自定义").tag(LLMRewritePreset.custom)
                             }
                             .pickerStyle(.segmented)
                             .labelsHidden()
-                            .frame(width: 240)
+                            .frame(width: 196)
                         }
 
                         if coordinator.settings.llmPreset == .custom {
+                            InsetDivider()
+
                             TextEditor(text: $coordinator.settings.llmCustomPrompt)
                                 .font(.system(size: 12.5))
-                                .frame(height: 82)
-                                .padding(4)
+                                .frame(height: 78)
+                                .padding(6)
                                 .background(
                                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                                         .fill(Color(nsColor: .textBackgroundColor))
@@ -750,73 +822,66 @@ private struct VocabularyAndLLMTab: View {
                                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                                         .strokeBorder(VoiceInputTheme.hairlineBorder, lineWidth: 1)
                                 )
-                        } else {
-                            Text(coordinator.settings.effectiveLLMSystemPrompt)
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
-                                .padding(10)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .fill(VoiceInputTheme.subtleSurface)
-                                )
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 9)
                         }
-                    }
 
-                    Divider()
+                        InsetDivider()
 
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 10) {
-                            Button {
-                                Task { await coordinator.testLLMConnection() }
-                            } label: {
-                                HStack(spacing: 6) {
-                                    if coordinator.isTestingLLM {
-                                        ProgressView().controlSize(.mini)
-                                    } else {
-                                        Image(systemName: "play.fill")
-                                            .font(.system(size: 10.5))
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Button {
+                                    Task { await coordinator.testLLMConnection() }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if coordinator.isTestingLLM {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            Image(systemName: "play.fill")
+                                                .font(.system(size: 10))
+                                        }
+                                        Text(coordinator.isTestingLLM ? "测试中…" : "测试润色")
+                                            .font(.system(size: 12, weight: .medium))
                                     }
-                                    Text(coordinator.isTestingLLM ? "测试中…" : "测试润色")
-                                        .font(.system(size: 12.5, weight: .medium))
                                 }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(coordinator.isTestingLLM)
+
+                                Spacer()
                             }
-                            .buttonStyle(.bordered)
-                            .disabled(coordinator.isTestingLLM)
 
-                            Text("测试句：“嗯那个今天测试一下语音输入系统”")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
+                            if let output = coordinator.llmTestResult {
+                                Text(output)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(output.hasPrefix("测试失败") ? VoiceInputTheme.danger : .primary)
+                                    .padding(9)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .fill(
+                                                output.hasPrefix("测试失败")
+                                                    ? VoiceInputTheme.danger.opacity(0.08)
+                                                    : VoiceInputTheme.emerald.opacity(0.09)
+                                            )
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .strokeBorder(
+                                                output.hasPrefix("测试失败")
+                                                    ? VoiceInputTheme.danger.opacity(0.25)
+                                                    : VoiceInputTheme.emerald.opacity(0.25),
+                                                lineWidth: 1
+                                            )
+                                    )
+                            }
                         }
-
-                        if let output = coordinator.llmTestResult {
-                            Text(output)
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(output.hasPrefix("测试失败") ? VoiceInputTheme.danger : .primary)
-                                .padding(10)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .fill(
-                                            output.hasPrefix("测试失败")
-                                                ? VoiceInputTheme.danger.opacity(0.08)
-                                                : VoiceInputTheme.emerald.opacity(0.09)
-                                        )
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .strokeBorder(
-                                            output.hasPrefix("测试失败")
-                                                ? VoiceInputTheme.danger.opacity(0.25)
-                                                : VoiceInputTheme.emerald.opacity(0.25),
-                                            lineWidth: 1
-                                        )
-                                )
-                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
                     }
                 }
             }
-            .padding(24)
+            .padding(20)
         }
     }
 
@@ -843,7 +908,7 @@ private struct VocabularyAndLLMTab: View {
     }
 }
 
-// MARK: - 4. History
+// MARK: - 4. History (历史)
 
 private struct HistorySettingsTab: View {
     @Bindable var coordinator: AppCoordinator
@@ -896,18 +961,18 @@ private struct HistorySettingsTab: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Top toolbar
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: 12))
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
-                    TextField("搜索历史转写…", text: $searchText)
+                    TextField("搜索…", text: $searchText)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12.5))
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5.5)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .frame(minWidth: 140, maxWidth: .infinity)
                 .background(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .fill(Color(nsColor: .textBackgroundColor))
@@ -924,33 +989,34 @@ private struct HistorySettingsTab: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 195)
+                .fixedSize()
 
                 Button(role: .destructive) {
                     showClearConfirm = true
                 } label: {
-                    Text("清空")
+                    Image(systemName: "trash")
                         .font(.system(size: 12))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(coordinator.history.isEmpty)
+                .help("清空全部")
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
 
             Divider()
 
             if filteredEntries.isEmpty {
                 VStack(spacing: 8) {
-                    Image(systemName: "clock.arrow.circlepath")
-                        .font(.system(size: 26))
+                    Image(systemName: "clock")
+                        .font(.system(size: 24))
                         .foregroundStyle(.tertiary)
-                    Text(coordinator.history.isEmpty ? "暂无听写历史记录" : "没有符合筛选条件的记录")
-                        .font(.system(size: 13.5, weight: .medium))
+                    Text(coordinator.history.isEmpty ? "暂无听写记录" : "无匹配记录")
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.secondary)
                     if !coordinator.history.isEmpty {
-                        Button("重置筛选") {
+                        Button("重置") {
                             searchText = ""
                             filter = .all
                         }
@@ -963,32 +1029,33 @@ private struct HistorySettingsTab: View {
                 HSplitView {
                     List(filteredEntries, selection: $selectedID) { entry in
                         VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 5) {
                                 Text(entry.createdAt, format: .dateTime.month().day().hour().minute())
-                                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                                     .foregroundStyle(.secondary)
+
+                                if entry.wasPolished {
+                                    Circle()
+                                        .fill(Color.accentColor)
+                                        .frame(width: 5, height: 5)
+                                }
+
                                 Spacer()
+
                                 Text(VoiceInputFormatting.compactSeconds(entry.duration))
-                                    .font(.system(size: 11).monospacedDigit())
+                                    .font(.system(size: 10.5).monospacedDigit())
                                     .foregroundStyle(.tertiary)
                             }
 
                             Text(entry.finalText)
                                 .font(.system(size: 12.5))
                                 .lineLimit(2)
-
-                            HStack(spacing: 5) {
-                                historyBadge(entry.mode == .realtimeWS ? "Realtime" : "HTTP")
-                                if entry.wasPolished {
-                                    historyBadge("已润色", accent: true)
-                                }
-                            }
                         }
-                        .padding(.vertical, 3)
+                        .padding(.vertical, 2)
                         .tag(entry.id)
                     }
                     .listStyle(.inset)
-                    .frame(minWidth: 230, idealWidth: 255, maxWidth: 290)
+                    .frame(minWidth: 205, idealWidth: 220, maxWidth: 250)
 
                     if let entry = selectedEntry {
                         historyDetailPane(entry)
@@ -1003,25 +1070,25 @@ private struct HistorySettingsTab: View {
                 Task { await coordinator.clearHistory() }
             }
         } message: {
-            Text("此操作会删除本地保存的 \(coordinator.history.count) 条听写记录，且无法撤销。")
+            Text("将删除本地保存的 \(coordinator.history.count) 条记录。")
         }
     }
 
     private func historyDetailPane(_ entry: TranscriptEntry) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .center) {
+                HStack(alignment: .center, spacing: 8) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(entry.createdAt, format: .dateTime.year().month().day().hour().minute().second())
+                        Text(entry.createdAt, format: .dateTime.month().day().hour().minute().second())
                             .font(.system(size: 13, weight: .semibold).monospacedDigit())
                         Text(detailMetadataLine(entry))
                             .font(.system(size: 11.5).monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
 
-                    Spacer()
+                    Spacer(minLength: 6)
 
-                    CopyFeedbackButton(textToCopy: entry.finalText, label: "复制结果")
+                    CopyFeedbackButton(textToCopy: entry.finalText, compact: true)
 
                     Button(role: .destructive) {
                         Task { await coordinator.deleteHistoryEntry(id: entry.id) }
@@ -1031,17 +1098,17 @@ private struct HistorySettingsTab: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .help("删除此条记录")
+                    .help("删除")
                 }
 
                 if entry.wasPolished, let polished = entry.polishedText {
-                    comparisonBox(title: "润色后（最终输出）", text: polished, highlight: true)
-                    comparisonBox(title: "STT 原始转写", text: entry.rawText, highlight: false)
+                    comparisonBox(title: "润色后", text: polished, highlight: true)
+                    comparisonBox(title: "原文", text: entry.rawText, highlight: false)
                 } else {
-                    comparisonBox(title: "转写文本", text: entry.finalText, highlight: true)
+                    comparisonBox(title: "转写", text: entry.finalText, highlight: true)
                 }
             }
-            .padding(18)
+            .padding(16)
         }
     }
 
@@ -1078,32 +1145,22 @@ private struct HistorySettingsTab: View {
             entry.mode == .realtimeWS ? "Realtime" : "HTTP",
             entry.sttModel
         ]
-        if let provider = entry.provider, !provider.isEmpty {
+        if let provider = entry.provider,
+           !provider.isEmpty,
+           !(entry.mode == .realtimeWS && provider.caseInsensitiveCompare("realtime") == .orderedSame) {
             parts.append(provider)
         }
         switch entry.deliveryOutcome {
         case .pasted:
-            parts.append("已自动粘贴")
+            parts.append("已粘贴")
         case .copiedOnly(let reason):
             parts.append("仅复制（\(reason)）")
         }
         return parts.joined(separator: " · ")
     }
-
-    private func historyBadge(_ text: String, accent: Bool = false) -> some View {
-        Text(text)
-            .font(.system(size: 10, weight: .medium))
-            .foregroundStyle(accent ? Color.accentColor : Color.secondary)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(accent ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.05))
-            )
-    }
 }
 
-// MARK: - 5. Permissions & Diagnostics
+// MARK: - 5. Permissions & Diagnostics (权限与诊断)
 
 private struct PermissionsSettingsTab: View {
     @Bindable var coordinator: AppCoordinator
@@ -1111,121 +1168,71 @@ private struct PermissionsSettingsTab: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                HStack(alignment: .firstTextBaseline) {
-                    tabHeader(
-                        title: "权限与诊断",
-                        subtitle: "检查 macOS 系统授权与全局热键监听引擎状态"
-                    )
-                    Spacer()
-                    Button {
-                        Task { await coordinator.refreshPermissions() }
-                    } label: {
-                        Label("刷新状态", systemImage: "arrow.clockwise")
-                            .font(.system(size: 12, weight: .medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                VStack(spacing: 10) {
-                    permissionCard(
+                SettingsGroup(
+                    title: "系统权限",
+                    footer: "若按 Fn 弹出表情面板，请前往「系统设置 → 键盘」将按下 🌐 键设为「不执行任何操作」。"
+                ) {
+                    permissionRow(
                         kind: .microphone,
                         icon: "mic.fill",
-                        description: "采集麦克风音频，生成 16 kHz WAV 与 24 kHz Realtime 流。",
                         granted: coordinator.permissions.microphone,
                         onRequest: { Task { await coordinator.requestMicrophonePermission() } }
                     )
 
-                    permissionCard(
+                    InsetDivider()
+
+                    permissionRow(
                         kind: .accessibility,
                         icon: "hand.point.up.left.fill",
-                        description: "在识别完成后模拟 Cmd+V 自动粘贴到当前光标位置（未开启时降级为仅复制）。",
                         granted: coordinator.permissions.accessibility,
                         onRequest: { Task { await coordinator.requestAccessibilityPermission() } }
                     )
 
-                    permissionCard(
+                    InsetDivider()
+
+                    permissionRow(
                         kind: .inputMonitoring,
                         icon: "keyboard.badge.ellipsis",
-                        description: "全局监听 Fn 按住说话、双击锁定以及 Esc 取消按键。",
                         granted: coordinator.permissions.inputMonitoring,
                         onRequest: { Task { await coordinator.requestInputMonitoringPermission() } }
                     )
-                }
-
-                SettingsSectionCard(title: "系统 Fn / Globe 键冲突建议") {
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: "info.circle.fill")
-                            .font(.system(size: 14))
-                            .foregroundStyle(Color.accentColor)
-                            .padding(.top, 1)
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("防止按下 Fn / Globe 键时弹出系统表情符号面板")
-                                .font(.system(size: 13, weight: .semibold))
-                            (
-                                Text("建议前往 macOS「系统设置 → 键盘 → 按下 ")
-                                + Text(Image(systemName: "globe"))
-                                + Text(" 键时」选择「不执行任何操作」，即可让 VoiceInput 独占 Fn 长按体验。")
-                            )
-                            .font(.system(size: 12))
+                } headerAccessory: {
+                    Button {
+                        Task { await coordinator.refreshPermissions() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(.secondary)
-                            .lineSpacing(3)
-                        }
                     }
+                    .buttonStyle(.plain)
+                    .help("刷新权限状态")
                 }
 
-                SettingsSectionCard(title: "运行状态诊断") {
-                    SettingsRow(
-                        title: "全局热键监听引擎",
-                        subtitle: coordinator.hotkeyEngineRunning ? "CGEventTap 已激活并正常接收按键" : "未启动（请先授予输入监控权限）"
-                    ) {
+                SettingsGroup(title: "诊断") {
+                    SettingsRow(title: "热键监听") {
                         statusPill(
                             text: coordinator.hotkeyEngineRunning ? "运行中" : "未运行",
                             ok: coordinator.hotkeyEngineRunning
                         )
                     }
 
-                    Divider()
+                    InsetDivider()
 
-                    SettingsRow(
-                        title: "可用音频输入设备",
-                        subtitle: "当前系统检测到的录音麦克风数量"
-                    ) {
-                        Text("\(coordinator.availableDevices.count) 个设备")
+                    SettingsRow(title: "输入设备") {
+                        Text("\(coordinator.availableDevices.count)")
                             .font(.system(size: 12.5, weight: .medium).monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                SettingsSectionCard(title: "最近运行日志") {
-                    HStack {
-                        Text("记录热键触发、录音耗时、网关响应与粘贴结果，便于排查异常")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-
-                        Spacer()
-
-                        if !coordinator.diagnosticLogs.isEmpty {
-                            CopyFeedbackButton(
-                                textToCopy: coordinator.diagnosticLogs.joined(separator: "\n"),
-                                compact: false
-                            )
-
-                            Button("清空") {
-                                coordinator.clearDiagnosticLogs()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-
+                SettingsGroup(title: "运行日志") {
                     if coordinator.diagnosticLogs.isEmpty {
-                        Text("暂无运行日志")
+                        Text("暂无日志")
                             .font(.system(size: 12))
                             .foregroundStyle(.tertiary)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
                     } else {
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 4) {
@@ -1237,21 +1244,32 @@ private struct PermissionsSettingsTab: View {
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                             }
-                            .padding(8)
+                            .padding(10)
                         }
-                        .frame(maxHeight: 140)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(Color(nsColor: .textBackgroundColor))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(VoiceInputTheme.hairlineBorder, lineWidth: 1)
-                        )
+                        .frame(maxHeight: 130)
+                    }
+                } headerAccessory: {
+                    if !coordinator.diagnosticLogs.isEmpty {
+                        HStack(spacing: 8) {
+                            CopyFeedbackButton(
+                                textToCopy: coordinator.diagnosticLogs.joined(separator: "\n"),
+                                compact: true
+                            )
+
+                            Button {
+                                coordinator.clearDiagnosticLogs()
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("清空日志")
+                        }
                     }
                 }
             }
-            .padding(24)
+            .padding(20)
         }
         .task {
             guard !coordinator.isPreviewMode else { return }
@@ -1259,74 +1277,56 @@ private struct PermissionsSettingsTab: View {
         }
     }
 
-    private func permissionCard(
+    private func permissionRow(
         kind: PermissionKind,
         icon: String,
-        description: String,
         granted: Bool,
         onRequest: @escaping () -> Void
     ) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Image(systemName: icon)
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(granted ? VoiceInputTheme.emerald : VoiceInputTheme.warning)
-                .frame(width: 34, height: 34)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill((granted ? VoiceInputTheme.emerald : VoiceInputTheme.warning).opacity(0.12))
-                )
+                .frame(width: 20)
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Text(kind.displayName)
-                        .font(.system(size: 13.5, weight: .semibold))
-                    statusPill(text: granted ? "已授权" : "未授权", ok: granted)
-                }
-                Text(description)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            Text(kind.displayName)
+                .font(.system(size: 13, weight: .medium))
+
+            statusPill(text: granted ? "已授权" : "未授权", ok: granted)
 
             Spacer(minLength: 8)
 
             HStack(spacing: 6) {
                 if !granted {
-                    Button("请求授权", action: onRequest)
+                    Button("请求", action: onRequest)
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                 }
 
-                Button("打开系统设置") {
+                Button("设置") {
                     coordinator.openSystemSettings(for: kind)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             }
         }
-        .padding(13)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(VoiceInputTheme.subtleSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(VoiceInputTheme.hairlineBorder, lineWidth: 1)
-        )
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(minHeight: 36)
     }
 
     private func statusPill(text: String, ok: Bool) -> some View {
         HStack(spacing: 4) {
             Image(systemName: ok ? "checkmark" : "exclamationmark")
-                .font(.system(size: 9.5, weight: .bold))
+                .font(.system(size: 9, weight: .bold))
             Text(text)
                 .font(.system(size: 11, weight: .semibold))
         }
         .foregroundStyle(ok ? VoiceInputTheme.emerald : VoiceInputTheme.warning)
-        .padding(.horizontal, 7.5)
-        .padding(.vertical, 3)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2.5)
         .background(
-            Capsule(style: .continuous)
+            Capsule(style: .circular)
                 .fill((ok ? VoiceInputTheme.emerald : VoiceInputTheme.warning).opacity(0.13))
         )
     }
@@ -1334,30 +1334,43 @@ private struct PermissionsSettingsTab: View {
 
 // MARK: - Reusable Components
 
-private func tabHeader(title: String, subtitle: String) -> some View {
-    VStack(alignment: .leading, spacing: 3) {
-        Text(title)
-            .font(.system(size: 18, weight: .semibold))
-        Text(subtitle)
-            .font(.system(size: 12.5))
-            .foregroundStyle(.secondary)
-    }
-}
-
-private struct SettingsSectionCard<Content: View>: View {
-    let title: String
+private struct SettingsGroup<Content: View, HeaderAccessory: View>: View {
+    let title: String?
+    let footer: String?
     @ViewBuilder let content: Content
+    @ViewBuilder let headerAccessory: HeaderAccessory
+
+    init(
+        title: String? = nil,
+        footer: String? = nil,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder headerAccessory: () -> HeaderAccessory
+    ) {
+        self.title = title
+        self.footer = footer
+        self.content = content()
+        self.headerAccessory = headerAccessory()
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(title)
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 6) {
+            if title != nil || HeaderAccessory.self != EmptyView.self {
+                HStack(alignment: .center) {
+                    if let title {
+                        Text(title)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    headerAccessory
+                }
+                .padding(.horizontal, 4)
+            }
 
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 0) {
                 content
             }
-            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(VoiceInputTheme.subtleSurface)
@@ -1366,31 +1379,63 @@ private struct SettingsSectionCard<Content: View>: View {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(VoiceInputTheme.hairlineBorder, lineWidth: 1)
             )
+
+            if let footer {
+                Text(footer)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineSpacing(2)
+                    .padding(.horizontal, 4)
+            }
         }
+    }
+}
+
+private extension SettingsGroup where HeaderAccessory == EmptyView {
+    init(
+        title: String? = nil,
+        footer: String? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.init(title: title, footer: footer, content: content) {
+            EmptyView()
+        }
+    }
+}
+
+private struct InsetDivider: View {
+    var body: some View {
+        Divider()
+            .padding(.leading, 14)
     }
 }
 
 private struct SettingsRow<Control: View>: View {
     let title: String
-    let subtitle: String
+    var note: String?
     @ViewBuilder let control: Control
 
     var body: some View {
         HStack(alignment: .center, spacing: 14) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 13, weight: .medium))
-                Text(subtitle)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 13))
+                if let note {
+                    Text(note)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
             }
             Spacer(minLength: 10)
             control
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(minHeight: 36)
     }
 }
 
-/// BenjaminUIX-inspired Gateway test button morphing from Spinner into emerald `✓ 已连通` pill.
+/// Tactile Gateway test button morphing from Spinner into emerald `✓ 已连通 · 12ms` pill.
 private struct GatewayTestButton: View {
     let isTesting: Bool
     let health: GatewayHealthResult?
@@ -1418,16 +1463,16 @@ private struct GatewayTestButton: View {
                     Text("测试连接")
                 }
             }
-            .font(.system(size: 12.5, weight: .semibold))
+            .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(foregroundColor)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5.5)
             .background(
-                Capsule(style: .continuous)
+                Capsule(style: .circular)
                     .fill(backgroundColor)
             )
             .overlay(
-                Capsule(style: .continuous)
+                Capsule(style: .circular)
                     .strokeBorder(borderColor, lineWidth: 1)
             )
         }
@@ -1463,7 +1508,6 @@ private struct GatewayTestButton: View {
 /// Model selector supporting preset choices plus inline custom model name editing.
 private struct ModelSelectorRow: View {
     let title: String
-    let subtitle: String
     @Binding var selectedModel: String
     let presets: [String]
 
@@ -1472,8 +1516,8 @@ private struct ModelSelectorRow: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            SettingsRow(title: title, subtitle: subtitle) {
+        VStack(alignment: .leading, spacing: 0) {
+            SettingsRow(title: title) {
                 Picker(title, selection: Binding(
                     get: { isCustom ? "__custom__" : selectedModel },
                     set: { value in
@@ -1494,14 +1538,18 @@ private struct ModelSelectorRow: View {
             }
 
             if isCustom {
-                HStack {
-                    Text("自定义模型 ID：")
+                HStack(spacing: 8) {
+                    Text("模型 ID")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
+                    Spacer()
                     TextField("输入模型名称", text: $selectedModel)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 12.5, design: .monospaced))
+                        .frame(width: 200)
                 }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 9)
             }
         }
     }
@@ -1524,7 +1572,7 @@ private struct ShortcutRecorderButton: View {
             HStack(spacing: 5) {
                 Image(systemName: isRecording ? "record.circle" : "command")
                     .font(.system(size: 11))
-                Text(isRecording ? "请按下组合键…" : shortcut.displayLabel)
+                Text(isRecording ? "按下组合键…" : shortcut.displayLabel)
                     .font(.system(size: 12, weight: .medium))
             }
             .foregroundStyle(isRecording ? Color.accentColor : Color.primary)
@@ -1615,7 +1663,7 @@ private struct ChipFlowLayout: Layout {
     var spacing: CGFloat = 6
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? 480
+        let maxWidth = proposal.width ?? 440
         var currentX: CGFloat = 0
         var currentY: CGFloat = 0
         var rowHeight: CGFloat = 0

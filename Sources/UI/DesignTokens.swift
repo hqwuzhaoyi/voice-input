@@ -27,6 +27,9 @@ enum VoiceInputTheme {
 
     /// Subtle secondary surface fill for grouped controls in light/dark mode.
     static let subtleSurface = Color.primary.opacity(0.035)
+
+    /// Subtle interactive row hover fill for popover and sidebar rows.
+    static let hoverFill = Color.primary.opacity(0.055)
 }
 
 enum VoiceInputFormatting {
@@ -52,24 +55,26 @@ enum SettingsTab: String, CaseIterable, Identifiable, Hashable, Sendable {
     case history
     case permissions
 
+    static let primaryTabs: [SettingsTab] = [.general, .gateway, .vocabularyAndLLM, .history]
+
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .general: return "通用与触发"
-        case .gateway: return "网关与模型"
-        case .vocabularyAndLLM: return "词库与 AI 润色"
-        case .history: return "历史记录"
+        case .general: return "常规"
+        case .gateway: return "服务"
+        case .vocabularyAndLLM: return "润色"
+        case .history: return "历史"
         case .permissions: return "权限与诊断"
         }
     }
 
     var systemImage: String {
         switch self {
-        case .general: return "keyboard"
-        case .gateway: return "server.rack"
+        case .general: return "slider.horizontal.3"
+        case .gateway: return "network"
         case .vocabularyAndLLM: return "text.badge.checkmark"
-        case .history: return "clock.arrow.circlepath"
+        case .history: return "clock"
         case .permissions: return "checkmark.shield"
         }
     }
@@ -113,11 +118,11 @@ struct CopyFeedbackButton: View {
             .padding(.horizontal, compact ? 6 : 8)
             .padding(.vertical, compact ? 4 : 4.5)
             .background(
-                Capsule(style: .continuous)
+                Capsule(style: .circular)
                     .fill(copied ? VoiceInputTheme.emerald.opacity(0.14) : VoiceInputTheme.subtleSurface)
             )
             .overlay(
-                Capsule(style: .continuous)
+                Capsule(style: .circular)
                     .strokeBorder(
                         copied ? VoiceInputTheme.emerald.opacity(0.35) : VoiceInputTheme.hairlineBorder,
                         lineWidth: 1
