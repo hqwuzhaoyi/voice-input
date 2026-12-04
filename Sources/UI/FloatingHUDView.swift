@@ -1,15 +1,39 @@
 import SwiftUI
 
 /// Floating dark HUD capsule rendered inside `FloatingHUDController`'s non-activating `NSPanel`.
-/// Designed in restrained `#111214` with crisp `white.opacity(0.12)` 1px rim and tactile spring transitions.
+/// Expression-first Impeccable craft: minimal `#111214` capsule, zero redundant copy,
+/// fixed-height auto-scrolling tail viewport for Realtime captions, and snappy checkmark feedback.
 struct FloatingHUDView: View {
     let coordinator: AppCoordinator
 
-    private var hasLiveTranscript: Bool {
-        if case .recording(_, _, let liveTranscript) = coordinator.hudState {
-            return !liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private enum HUDVisualPhase: Equatable {
+        case idle
+        case recordingCompact(locked: Bool)
+        case recordingWithTranscript(locked: Bool)
+        case processing(isPolishing: Bool)
+        case success(isPasted: Bool)
+        case error
+    }
+
+    private var visualPhase: HUDVisualPhase {
+        switch coordinator.hudState {
+        case .idle:
+            return .idle
+        case .recording(let locked, _, let liveTranscript):
+            let hasText = !liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return hasText ? .recordingWithTranscript(locked: locked) : .recordingCompact(locked: locked)
+        case .transcribing:
+            return .processing(isPolishing: false)
+        case .polishing:
+            return .processing(isPolishing: true)
+        case .success(let result, _):
+            if case .pasted = result {
+                return .success(isPasted: true)
+            }
+            return .success(isPasted: false)
+        case .error:
+            return .error
         }
-        return false
     }
 
     var body: some View {
@@ -20,222 +44,230 @@ struct FloatingHUDView: View {
 
             case .recording(let locked, _, let liveTranscript):
                 recordingCapsule(locked: locked, liveTranscript: liveTranscript)
-                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
 
             case .transcribing:
-                processingPill(label: "转写中…")
-                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
+                processingPill(isPolishing: false)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
 
             case .polishing:
-                processingPill(label: "AI 润色中…")
-                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
+                processingPill(isPolishing: true)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
 
-            case .success(let result, let preview):
-                successPill(result: result, preview: preview)
-                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
+            case .success(let result, _):
+                successPill(result: result)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
 
             case .error(let message, let canRetry):
                 errorPill(message: message, canRetry: canRetry)
-                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
             }
         }
-        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: coordinator.hudState)
-        .padding(14) // Margin for soft drop shadow inside borderless panel
-        .fixedSize()
+        .animation(.spring(response: 0.24, dampingFraction: 0.86), value: visualPhase)
+        .padding(14)
     }
 
     // MARK: - Recording State
 
+    @ViewBuilder
     private func recordingCapsule(locked: Bool, liveTranscript: String) -> some View {
         let trimmedTranscript = liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cornerRadius: CGFloat = trimmedTranscript.isEmpty ? 22 : 16
+        if trimmedTranscript.isEmpty {
+            compactRecordingPill(locked: locked)
+        } else {
+            realtimeTranscriptCard(locked: locked, transcript: trimmedTranscript)
+        }
+    }
 
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 12) {
-                HStack(spacing: 7) {
-                    if coordinator.settings.transcriptionMode == .realtimeWS {
-                        RealtimeStatusDot(connected: coordinator.isRealtimeConnected)
-                    } else {
-                        Circle()
-                            .fill(VoiceInputTheme.danger)
-                            .frame(width: 7, height: 7)
-                    }
+    private func compactRecordingPill(locked: Bool) -> some View {
+        HStack(spacing: 10) {
+            recordingStatusDot
+            WaveformBarsView(levels: coordinator.audioLevels)
+            if locked {
+                lockedControls
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            Capsule(style: .circular)
+                .fill(VoiceInputTheme.hudSurface.opacity(0.95))
+        )
+        .overlay(
+            Capsule(style: .circular)
+                .strokeBorder(VoiceInputTheme.hudRim, lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.36), radius: 14, x: 0, y: 6)
+    }
 
-                    Text(triggerBadgeLabel(locked: locked))
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.86))
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(VoiceInputTheme.hudSubtleFill)
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
-                )
-
+    private func realtimeTranscriptCard(locked: Bool, transcript: String) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                recordingStatusDot
                 WaveformBarsView(levels: coordinator.audioLevels)
 
+                Spacer(minLength: 8)
+
                 Text(VoiceInputFormatting.timerString(from: coordinator.recordingDuration))
-                    .font(.system(size: 12.5, weight: .medium).monospacedDigit())
-                    .foregroundStyle(Color.white.opacity(0.84))
-                    .frame(minWidth: 34, alignment: .trailing)
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(Color.white.opacity(0.55))
 
                 if locked {
-                    HStack(spacing: 6) {
-                        Button {
-                            Task { await coordinator.cancelRecording() }
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 10.5, weight: .bold))
-                                .foregroundStyle(Color.white.opacity(0.78))
-                                .frame(width: 24, height: 24)
-                                .background(
-                                    Circle()
-                                        .fill(Color.white.opacity(0.10))
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .help("取消录音 (Esc)")
-
-                        Button {
-                            Task { await coordinator.stopManualRecording() }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 10.5, weight: .bold))
-                                Text("完成")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                            }
-                            .foregroundStyle(VoiceInputTheme.hudSurface)
-                            .padding(.horizontal, 10)
-                            .frame(height: 24)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(Color.white.opacity(0.95))
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .help("停止并转写")
-                    }
+                    lockedControls
                 }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
 
-            if !trimmedTranscript.isEmpty {
-                Rectangle()
-                    .fill(Color.white.opacity(0.09))
-                    .frame(height: 1)
+            Rectangle()
+                .fill(Color.white.opacity(0.08))
+                .frame(height: 1)
 
-                Text(trimmedTranscript)
-                    .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.92))
-                    .lineSpacing(3)
-                    .lineLimit(3)
-                    .truncationMode(.head)
-                    .frame(maxWidth: 360, alignment: .leading)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(transcript)
+                            .font(.system(size: 13, weight: .regular))
+                            .foregroundStyle(Color.white.opacity(0.92))
+                            .lineSpacing(3)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Color.clear
+                            .frame(height: 1)
+                            .id("hud_transcript_tail")
+                    }
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 9)
+                }
+                .frame(height: 76)
+                .onAppear {
+                    proxy.scrollTo("hud_transcript_tail", anchor: .bottom)
+                }
+                .onChange(of: transcript) { _, _ in
+                    proxy.scrollTo("hud_transcript_tail", anchor: .bottom)
+                }
             }
         }
+        .frame(width: 380)
         .background(
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(VoiceInputTheme.hudSurface.opacity(0.95))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(VoiceInputTheme.hudRim, lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.36), radius: 14, x: 0, y: 6)
+    }
+
+    @ViewBuilder
+    private var recordingStatusDot: some View {
+        if coordinator.settings.transcriptionMode == .realtimeWS {
+            RealtimeStatusDot(connected: coordinator.isRealtimeConnected)
+        } else {
+            RecordingPulseDot()
+        }
+    }
+
+    private var lockedControls: some View {
+        HStack(spacing: 6) {
+            Button {
+                Task { await coordinator.cancelRecording() }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Color.white.opacity(0.76))
+                    .frame(width: 22, height: 22)
+                    .background(
+                        Circle()
+                            .fill(Color.white.opacity(0.11))
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("取消 (Esc)")
+
+            Button {
+                Task { await coordinator.stopManualRecording() }
+            } label: {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(VoiceInputTheme.hudSurface)
+                    .frame(width: 22, height: 22)
+                    .background(
+                        Circle()
+                            .fill(Color.white.opacity(0.95))
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("完成")
+        }
     }
 
     // MARK: - Processing State
 
-    private func processingPill(label: String) -> some View {
-        HStack(spacing: 9) {
+    private func processingPill(isPolishing: Bool) -> some View {
+        HStack(spacing: 7) {
             ProgressView()
                 .controlSize(.small)
                 .colorScheme(.dark)
 
-            Text(label)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.92))
+            if isPolishing {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.84))
+            }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(
-            Capsule(style: .continuous)
+            Capsule(style: .circular)
                 .fill(VoiceInputTheme.hudSurface.opacity(0.95))
         )
         .overlay(
-            Capsule(style: .continuous)
+            Capsule(style: .circular)
                 .strokeBorder(VoiceInputTheme.hudRim, lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.36), radius: 14, x: 0, y: 6)
     }
 
-    // MARK: - Success State (Spinner -> ✓ Badge Morph)
+    // MARK: - Success State (Minimal Checkmark Morph)
 
-    private func successPill(result: DeliveryOutcome, preview: String) -> some View {
+    private func successPill(result: DeliveryOutcome) -> some View {
         let isPasted: Bool
-        let badgeTitle: String
-        let badgeColor: Color
+        let tintColor: Color
 
         switch result {
         case .pasted:
             isPasted = true
-            badgeTitle = "已粘贴"
-            badgeColor = VoiceInputTheme.emerald
+            tintColor = VoiceInputTheme.emerald
         case .copiedOnly:
             isPasted = false
-            badgeTitle = "已复制"
-            badgeColor = Color(red: 56 / 255, green: 189 / 255, blue: 248 / 255)
+            tintColor = Color(red: 56 / 255, green: 189 / 255, blue: 248 / 255)
         }
 
-        let cleanPreview = preview
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        return HStack(spacing: 10) {
-            HStack(spacing: 5) {
-                Image(systemName: isPasted ? "checkmark" : "doc.on.doc.fill")
-                    .font(.system(size: 10.5, weight: .bold))
-                Text(badgeTitle)
-                    .font(.system(size: 12, weight: .semibold))
+        return HStack(spacing: 5) {
+            if !isPasted {
+                Image(systemName: "doc.on.doc.fill")
+                    .font(.system(size: 11.5, weight: .semibold))
             }
-            .foregroundStyle(badgeColor)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(badgeColor.opacity(0.16))
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(badgeColor.opacity(0.35), lineWidth: 1)
-            )
-
-            if !cleanPreview.isEmpty {
-                Text(cleanPreview)
-                    .font(.system(size: 12.5, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.78))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: 230, alignment: .leading)
-            }
+            Image(systemName: "checkmark")
+                .font(.system(size: 13, weight: .bold))
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .foregroundStyle(tintColor)
+        .padding(.horizontal, isPasted ? 15 : 13)
+        .padding(.vertical, 10)
         .background(
-            Capsule(style: .continuous)
-                .fill(VoiceInputTheme.hudSurface.opacity(0.95))
+            Capsule(style: .circular)
+                .fill(VoiceInputTheme.hudSurface.opacity(0.96))
         )
         .overlay(
-            Capsule(style: .continuous)
-                .strokeBorder(VoiceInputTheme.hudRim, lineWidth: 1)
+            Capsule(style: .circular)
+                .fill(tintColor.opacity(0.14))
+        )
+        .overlay(
+            Capsule(style: .circular)
+                .strokeBorder(tintColor.opacity(0.38), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.36), radius: 14, x: 0, y: 6)
     }
@@ -243,44 +275,40 @@ struct FloatingHUDView: View {
     // MARK: - Error State
 
     private func errorPill(message: String, canRetry: Bool) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 9) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(VoiceInputTheme.danger)
 
             Text(message)
-                .font(.system(size: 12.5, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Color.white.opacity(0.92))
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 260, alignment: .leading)
+                .frame(maxWidth: 250, alignment: .leading)
 
             if canRetry {
                 Button {
                     Task { await coordinator.retryLastFailed() }
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text("重试")
-                            .font(.system(size: 11.5, weight: .semibold))
-                    }
-                    .foregroundStyle(VoiceInputTheme.hudSurface)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4.5)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(Color.white.opacity(0.94))
-                    )
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(VoiceInputTheme.hudSurface)
+                        .frame(width: 24, height: 24)
+                        .background(
+                            Circle()
+                                .fill(Color.white.opacity(0.94))
+                        )
                 }
                 .buttonStyle(.plain)
+                .help("重试")
             }
 
             Button {
                 coordinator.dismissHUD()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 10.5, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(Color.white.opacity(0.72))
                     .frame(width: 22, height: 22)
                     .background(
@@ -303,21 +331,6 @@ struct FloatingHUDView: View {
         )
         .shadow(color: .black.opacity(0.38), radius: 14, x: 0, y: 6)
     }
-
-    // MARK: - Helpers
-
-    private func triggerBadgeLabel(locked: Bool) -> String {
-        if locked {
-            return "锁定中"
-        }
-        if coordinator.settings.enableFnHoldToTalk {
-            return "Fn"
-        }
-        if coordinator.settings.fallbackShortcut != .none {
-            return coordinator.settings.fallbackShortcut.displayLabel
-        }
-        return "录音中"
-    }
 }
 
 // MARK: - Subviews
@@ -338,6 +351,22 @@ private struct WaveformBarsView: View {
             }
         }
         .frame(height: 22)
+    }
+}
+
+private struct RecordingPulseDot: View {
+    @State private var pulse = false
+
+    var body: some View {
+        Circle()
+            .fill(VoiceInputTheme.danger)
+            .frame(width: 7, height: 7)
+            .opacity(pulse ? 0.52 : 1.0)
+            .onAppear {
+                withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) {
+                    pulse = true
+                }
+            }
     }
 }
 

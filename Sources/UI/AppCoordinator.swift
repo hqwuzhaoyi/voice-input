@@ -663,9 +663,15 @@ final class AppCoordinator {
 
     private func scheduleAutoDismiss() {
         guard !isPreviewMode else { return }
+        let delayMs: Int
+        if case .success(let result, _) = hudState, case .pasted = result {
+            delayMs = 750
+        } else {
+            delayMs = 1100
+        }
         autoDismissTask?.cancel()
         autoDismissTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(1400))
+            try? await Task.sleep(for: .milliseconds(delayMs))
             guard let self, !Task.isCancelled else { return }
             if case .success = self.hudState {
                 self.hudState = .idle

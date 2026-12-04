@@ -10,6 +10,7 @@ final class FloatingHUDController {
     private let panel: NSPanel
     private let hostingView: NSHostingView<FloatingHUDView>
     private var isObserving = false
+    private var lastTargetFrame: NSRect = .zero
 
     init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
@@ -64,6 +65,7 @@ final class FloatingHUDController {
 
     private func syncPanelVisibilityAndFrame() {
         if coordinator.hudState == .idle {
+            lastTargetFrame = .zero
             if panel.isVisible {
                 panel.orderOut(nil)
             }
@@ -74,8 +76,8 @@ final class FloatingHUDController {
         hostingView.layoutSubtreeIfNeeded()
         let fitting = hostingView.fittingSize
         let size = NSSize(
-            width: max(120, ceil(fitting.width)),
-            height: max(56, ceil(fitting.height))
+            width: max(60, ceil(fitting.width)),
+            height: max(44, ceil(fitting.height))
         )
 
         let screen = targetScreen()
@@ -89,11 +91,21 @@ final class FloatingHUDController {
         }
 
         let targetFrame = NSRect(x: round(originX), y: round(originY), width: size.width, height: size.height)
-        panel.setFrame(targetFrame, display: true)
+        if !panel.isVisible || !Self.framesApproximatelyEqual(lastTargetFrame, targetFrame) {
+            lastTargetFrame = targetFrame
+            panel.setFrame(targetFrame, display: true)
+        }
 
         if !panel.isVisible {
             panel.orderFrontRegardless()
         }
+    }
+
+    private static func framesApproximatelyEqual(_ lhs: NSRect, _ rhs: NSRect) -> Bool {
+        abs(lhs.origin.x - rhs.origin.x) <= 0.5
+            && abs(lhs.origin.y - rhs.origin.y) <= 0.5
+            && abs(lhs.size.width - rhs.size.width) <= 0.5
+            && abs(lhs.size.height - rhs.size.height) <= 0.5
     }
 
     private func targetScreen() -> NSScreen? {
