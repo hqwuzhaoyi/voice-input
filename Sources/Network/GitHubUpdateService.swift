@@ -424,7 +424,7 @@ final class GitHubUpdateService: AppUpdateServicing, Sendable {
 
         /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
         rm -rf "$BACKUP_APP" "$TEMP_DIR"
-        open -n "$TARGET_APP"
+        open "$TARGET_APP"
         """
 
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)

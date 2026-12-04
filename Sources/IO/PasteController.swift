@@ -132,7 +132,7 @@ final class PasteController: PasteControlling, @unchecked Sendable {
     }
 
     private static func postCommandV() {
-        let source = CGEventSource(stateID: .hidSystemState)
+        let source = CGEventSource(stateID: .privateState)
         guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: virtualKeyANSI_V, keyDown: true),
               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: virtualKeyANSI_V, keyDown: false)
         else {
@@ -143,6 +143,7 @@ final class PasteController: PasteControlling, @unchecked Sendable {
         keyUp.flags = .maskCommand
 
         keyDown.post(tap: .cghidEventTap)
+        usleep(10_000)
         keyUp.post(tap: .cghidEventTap)
     }
 }

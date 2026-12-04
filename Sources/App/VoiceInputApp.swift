@@ -58,9 +58,33 @@ final class VoiceInputAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        terminateDuplicateInstances()
+
         hudController.start()
         Task { @MainActor [weak self] in
             await self?.coordinator.start(probeGateway: true)
+        }
+    }
+
+    private func terminateDuplicateInstances() {
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.shawn.voiceinput"
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        let others = NSRunningApplication
+            .runningApplications(withBundleIdentifier: bundleID)
+            .filter { $0.processIdentifier != currentPID }
+
+        guard !others.isEmpty else { return }
+        for app in others {
+            app.terminate()
+        }
+
+        let deadline = Date().addingTimeInterval(0.4)
+        while Date() < deadline && others.contains(where: { !$0.isTerminated }) {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+
+        for app in others where !app.isTerminated {
+            app.forceTerminate()
         }
     }
 

@@ -161,6 +161,7 @@ final class AppCoordinator {
 
         guard !isPreviewMode else { return }
 
+        logEvent("应用启动（v\(currentAppVersion), PID=\(ProcessInfo.processInfo.processIdentifier)）")
         startListeningForHotkeys()
         await startHotkeyEngineIfPossible()
 

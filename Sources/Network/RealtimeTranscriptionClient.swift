@@ -100,7 +100,8 @@ struct RealtimeTranscriptAccumulator: Sendable {
 
     mutating func beginFinalizing() -> (shouldCommit: Bool, shouldWaitForResponse: Bool, useLegacySchema: Bool) {
         isFinalizing = true
-        let shouldCommit = uncommittedBytes >= 4_800
+        let hasTextAlready = !fullJoinedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let shouldCommit = uncommittedBytes >= 9_600 || (!hasTextAlready && uncommittedBytes >= 4_800)
         let shouldWaitForResponse = shouldCommit || hasActiveResponse
         return (shouldCommit, shouldWaitForResponse, useLegacySchema)
     }
@@ -185,7 +186,12 @@ struct RealtimeTranscriptAccumulator: Sendable {
         }
         currentSegment = ""
 
-        if !chosen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let trimmedChosen = chosen.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedChosen.isEmpty {
+            if isFinalizing,
+               committedSegments.last?.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedChosen {
+                return [.emit(.partialReplace(fullJoinedText))]
+            }
             committedSegments.append(chosen)
         }
         return [.emit(.partialReplace(fullJoinedText))]
@@ -567,9 +573,10 @@ final class RealtimeTranscriptionSession: RealtimeTranscriptionSessionProtocol, 
     }
 
     static func buildResponseCreateJSON(legacySchema: Bool) throws -> String {
+        let trailingInstructions = "Transcribe only newly spoken audio in the latest buffer. If there is only silence or background noise, output an empty string. Never repeat previous transcriptions."
         let responseConfig: [String: Any] = legacySchema
-            ? ["modalities": ["text"]]
-            : ["output_modalities": ["text"]]
+            ? ["modalities": ["text"], "instructions": trailingInstructions]
+            : ["output_modalities": ["text"], "instructions": trailingInstructions]
         return try buildJSONString([
             "type": "response.create",
             "response": responseConfig
