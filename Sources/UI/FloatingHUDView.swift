@@ -64,7 +64,6 @@ struct FloatingHUDView: View {
             }
         }
         .animation(.spring(response: 0.24, dampingFraction: 0.86), value: visualPhase)
-        .padding(14)
     }
 
     // MARK: - Recording State
@@ -91,13 +90,12 @@ struct FloatingHUDView: View {
         .padding(.vertical, 9)
         .background(
             Capsule(style: .circular)
-                .fill(VoiceInputTheme.hudSurface.opacity(0.95))
+                .fill(VoiceInputTheme.hudSurface)
         )
         .overlay(
             Capsule(style: .circular)
                 .strokeBorder(VoiceInputTheme.hudRim, lineWidth: 1)
         )
-        .shadow(color: .black.opacity(0.36), radius: 14, x: 0, y: 6)
     }
 
     private func realtimeTranscriptCard(locked: Bool, transcript: String) -> some View {
@@ -152,13 +150,12 @@ struct FloatingHUDView: View {
         .frame(width: 380)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(VoiceInputTheme.hudSurface.opacity(0.95))
+                .fill(VoiceInputTheme.hudSurface)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(VoiceInputTheme.hudRim, lineWidth: 1)
         )
-        .shadow(color: .black.opacity(0.36), radius: 14, x: 0, y: 6)
     }
 
     @ViewBuilder
@@ -222,13 +219,12 @@ struct FloatingHUDView: View {
         .padding(.vertical, 10)
         .background(
             Capsule(style: .circular)
-                .fill(VoiceInputTheme.hudSurface.opacity(0.95))
+                .fill(VoiceInputTheme.hudSurface)
         )
         .overlay(
             Capsule(style: .circular)
                 .strokeBorder(VoiceInputTheme.hudRim, lineWidth: 1)
         )
-        .shadow(color: .black.opacity(0.36), radius: 14, x: 0, y: 6)
     }
 
     // MARK: - Success State (Minimal Checkmark Morph)
@@ -259,7 +255,7 @@ struct FloatingHUDView: View {
         .padding(.vertical, 10)
         .background(
             Capsule(style: .circular)
-                .fill(VoiceInputTheme.hudSurface.opacity(0.96))
+                .fill(VoiceInputTheme.hudSurface)
         )
         .overlay(
             Capsule(style: .circular)
@@ -269,7 +265,6 @@ struct FloatingHUDView: View {
             Capsule(style: .circular)
                 .strokeBorder(tintColor.opacity(0.38), lineWidth: 1)
         )
-        .shadow(color: .black.opacity(0.36), radius: 14, x: 0, y: 6)
     }
 
     // MARK: - Error State
@@ -323,13 +318,12 @@ struct FloatingHUDView: View {
         .padding(.vertical, 9)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(VoiceInputTheme.hudSurface.opacity(0.96))
+                .fill(VoiceInputTheme.hudSurface)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(VoiceInputTheme.danger.opacity(0.38), lineWidth: 1)
         )
-        .shadow(color: .black.opacity(0.38), radius: 14, x: 0, y: 6)
     }
 }
 

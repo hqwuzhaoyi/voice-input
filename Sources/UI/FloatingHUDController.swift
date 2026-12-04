@@ -18,6 +18,9 @@ final class FloatingHUDController {
         let rootView = FloatingHUDView(coordinator: coordinator)
         let hostingView = NSHostingView(rootView: rootView)
         hostingView.sizingOptions = [.intrinsicContentSize]
+        hostingView.wantsLayer = true
+        hostingView.layer?.backgroundColor = NSColor.clear.cgColor
+        hostingView.layer?.isOpaque = false
         self.hostingView = hostingView
 
         let panel = NSPanel(
@@ -31,6 +34,8 @@ final class FloatingHUDController {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
+        panel.titlebarAppearsTransparent = true
+        panel.titleVisibility = .hidden
         panel.hidesOnDeactivate = false
         panel.isFloatingPanel = true
         panel.becomesKeyOnlyIfNeeded = true
@@ -76,8 +81,8 @@ final class FloatingHUDController {
         hostingView.layoutSubtreeIfNeeded()
         let fitting = hostingView.fittingSize
         let size = NSSize(
-            width: max(60, ceil(fitting.width)),
-            height: max(44, ceil(fitting.height))
+            width: max(32, ceil(fitting.width)),
+            height: max(32, ceil(fitting.height))
         )
 
         let screen = targetScreen()
@@ -85,9 +90,9 @@ final class FloatingHUDController {
         let originX = visibleFrame.midX - size.width / 2
         let originY: CGFloat = switch coordinator.settings.hudPosition {
         case .bottomCenter:
-            visibleFrame.minY + 18
+            visibleFrame.minY + 28
         case .topCenter:
-            visibleFrame.maxY - size.height - 12
+            visibleFrame.maxY - size.height - 20
         }
 
         let targetFrame = NSRect(x: round(originX), y: round(originY), width: size.width, height: size.height)
