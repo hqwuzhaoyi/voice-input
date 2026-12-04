@@ -271,25 +271,6 @@ final class GatewayAndStorageTests: XCTestCase {
         XCTAssertEqual(fatalActions, [.emit(.error("upstream dropped")), .failFinalize("upstream dropped")])
     }
 
-    func testRealtimeAccumulatorDedupsTrailingDuplicateAndSkipsTinyTrailingCommit() {
-        var accumulator = RealtimeTranscriptAccumulator()
-
-        // First spoken segment already completed via server_vad
-        _ = accumulator.processEventData(Data(#"{"type":"response.output_text.delta","delta":"你好世界"}"#.utf8))
-        _ = accumulator.processEventData(Data(#"{"type":"response.output_text.done","text":"你好世界"}"#.utf8))
-        XCTAssertEqual(accumulator.fullJoinedText, "你好世界")
-
-        // Trailing < 200ms audio (6000 B < 9600 B) when text already exists should not commit again
-        accumulator.recordAppendedAudio(byteCount: 6_000)
-        let plan = accumulator.beginFinalizing()
-        XCTAssertFalse(plan.shouldCommit)
-
-        // Even if a duplicate trailing segment arrives during finalize, it is deduplicated
-        _ = accumulator.processEventData(Data(#"{"type":"response.output_text.delta","delta":"你好世界"}"#.utf8))
-        _ = accumulator.processEventData(Data(#"{"type":"response.output_text.done","text":"你好世界"}"#.utf8))
-        XCTAssertEqual(accumulator.fullJoinedText, "你好世界")
-    }
-
     func testRealtimeSessionUpdateJSONPayloads() throws {
         var settings = AppSettings.default
         settings.language = .zh
