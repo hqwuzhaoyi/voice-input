@@ -266,16 +266,8 @@ private struct GatewaySettingsTab: View {
 
                 SettingsSectionCard(title: "voice-gateway 服务") {
                     VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("服务地址")
-                                .font(.system(size: 13, weight: .medium))
-                            Spacer()
-                            HStack(spacing: 6) {
-                                presetPill(title: "本地 :8091", url: "http://127.0.0.1:8091")
-                                presetPill(title: "局域网", url: "http://192.168.1.10:8091")
-                                presetPill(title: "Tailscale", url: "http://100.64.0.1:8091")
-                            }
-                        }
+                        Text("服务地址")
+                            .font(.system(size: 13, weight: .medium))
 
                         TextField("http://127.0.0.1:8091", text: $coordinator.settings.gatewayBaseURL)
                             .textFieldStyle(.roundedBorder)
@@ -379,29 +371,6 @@ private struct GatewaySettingsTab: View {
             }
             .padding(24)
         }
-    }
-
-    private func presetPill(title: String, url: String) -> some View {
-        let isActive = coordinator.settings.gatewayBaseURL == url
-        return Button(title) {
-            coordinator.settings.gatewayBaseURL = url
-        }
-        .buttonStyle(.plain)
-        .font(.system(size: 11, weight: isActive ? .semibold : .medium))
-        .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3.5)
-        .background(
-            Capsule(style: .continuous)
-                .fill(isActive ? Color.accentColor.opacity(0.12) : VoiceInputTheme.subtleSurface)
-        )
-        .overlay(
-            Capsule(style: .continuous)
-                .strokeBorder(
-                    isActive ? Color.accentColor.opacity(0.32) : VoiceInputTheme.hairlineBorder,
-                    lineWidth: 1
-                )
-        )
     }
 }
 
