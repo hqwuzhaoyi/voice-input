@@ -133,4 +133,12 @@ final class SharedModelsTests: XCTestCase {
         XCTAssertNotNil(VoiceInputError.microphonePermissionDenied.errorDescription)
         XCTAssertNotNil(VoiceInputError.payloadTooLarge(maxMB: 26).errorDescription)
     }
+
+    func testHostBundleATSConfigurationAllowsTailscaleHTTP() {
+        let ats = Bundle.main.object(forInfoDictionaryKey: "NSAppTransportSecurity") as? [String: Any]
+        XCTAssertEqual(ats?["NSAllowsArbitraryLoads"] as? Bool, true)
+        XCTAssertNil(ats?["NSAllowsLocalNetworking"])
+        XCTAssertNil(ats?["NSAllowsArbitraryLoadsInWebContent"])
+        XCTAssertNil(ats?["NSAllowsArbitraryLoadsForMedia"])
+    }
 }
