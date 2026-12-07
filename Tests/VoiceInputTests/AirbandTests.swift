@@ -399,6 +399,15 @@ final class FakeHIDLister: BluetoothHIDDeviceListing, @unchecked Sendable {
     }
 }
 
+final class AirbandTestHarness: @unchecked Sendable {
+    let hardware = ScriptedHeadsetHardware()
+    let keeper: RecordingInputKeeper
+
+    init() {
+        self.keeper = RecordingInputKeeper(hardware: hardware)
+    }
+}
+
 // MARK: - Volume & HAL Tests
 
 final class AirbandVolumeAndHALTests: XCTestCase {
@@ -671,16 +680,9 @@ final class AirbandVolumeAndHALTests: XCTestCase {
 
 @MainActor
 final class HighStereoTransitionTests: XCTestCase {
-    private var hardware: ScriptedHeadsetHardware!
-    private var keeper: RecordingInputKeeper!
-
-    override func setUp() async throws {
-        try await super.setUp()
-        await MainActor.run {
-            hardware = ScriptedHeadsetHardware()
-            keeper = RecordingInputKeeper(hardware: hardware)
-        }
-    }
+    private let harness = AirbandTestHarness()
+    private var hardware: ScriptedHeadsetHardware { harness.hardware }
+    private var keeper: RecordingInputKeeper { harness.keeper }
 
     private static var fastVolumeConfig: StereoHFPTransitionConfig {
         var config = StereoHFPTransitionConfig.default
@@ -1055,16 +1057,9 @@ final class BluetoothHIDRecordTests: XCTestCase {
 
 @MainActor
 final class BluetoothHIDControllerTests: XCTestCase {
-    private var hardware: ScriptedHeadsetHardware!
-    private var keeper: RecordingInputKeeper!
-
-    override func setUp() async throws {
-        try await super.setUp()
-        await MainActor.run {
-            hardware = ScriptedHeadsetHardware()
-            keeper = RecordingInputKeeper(hardware: hardware)
-        }
-    }
+    private let harness = AirbandTestHarness()
+    private var hardware: ScriptedHeadsetHardware { harness.hardware }
+    private var keeper: RecordingInputKeeper { harness.keeper }
 
     private func makeController(
         hidLister: FakeHIDLister,
