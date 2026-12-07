@@ -674,10 +674,12 @@ final class HighStereoTransitionTests: XCTestCase {
     private var hardware: ScriptedHeadsetHardware!
     private var keeper: RecordingInputKeeper!
 
-    override func setUp() {
-        super.setUp()
-        hardware = ScriptedHeadsetHardware()
-        keeper = RecordingInputKeeper(hardware: hardware)
+    override func setUp() async throws {
+        try await super.setUp()
+        await MainActor.run {
+            hardware = ScriptedHeadsetHardware()
+            keeper = RecordingInputKeeper(hardware: hardware)
+        }
     }
 
     private static var fastVolumeConfig: StereoHFPTransitionConfig {
@@ -1056,10 +1058,12 @@ final class BluetoothHIDControllerTests: XCTestCase {
     private var hardware: ScriptedHeadsetHardware!
     private var keeper: RecordingInputKeeper!
 
-    override func setUp() {
-        super.setUp()
-        hardware = ScriptedHeadsetHardware()
-        keeper = RecordingInputKeeper(hardware: hardware)
+    override func setUp() async throws {
+        try await super.setUp()
+        await MainActor.run {
+            hardware = ScriptedHeadsetHardware()
+            keeper = RecordingInputKeeper(hardware: hardware)
+        }
     }
 
     private func makeController(
