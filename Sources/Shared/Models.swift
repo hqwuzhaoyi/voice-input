@@ -95,6 +95,25 @@ enum HUDPosition: String, Codable, CaseIterable, Identifiable, Equatable, Hashab
     }
 }
 
+/// Preset idle timeouts for releasing AirPods Stereo HFP back to A2DP.
+enum AirbandIdleTimeout: Int, Codable, CaseIterable, Identifiable, Equatable, Hashable, Sendable {
+    case never = 0
+    case fiveMinutes = 5
+    case tenMinutes = 10
+    case thirtyMinutes = 30
+
+    var id: Int { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .never: return "永不"
+        case .fiveMinutes: return "5 分钟"
+        case .tenMinutes: return "10 分钟"
+        case .thirtyMinutes: return "30 分钟"
+        }
+    }
+}
+
 /// Preset system prompts for optional external OpenAI-compatible LLM text cleanup.
 enum LLMRewritePreset: String, Codable, CaseIterable, Identifiable, Equatable, Hashable, Sendable {
     case lightClean
@@ -163,6 +182,17 @@ struct AppSettings: Codable, Equatable, Sendable {
     var llmPreset: LLMRewritePreset
     var llmCustomPrompt: String
 
+    // Airband (AirPods 48 kHz Stereo HFP + Instant Mic)
+    var airbandEnabled: Bool
+    var airbandPrewarmMic: Bool
+    var airbandAutoEnableOnConnect: Bool
+    var airbandPauseOnSleep: Bool
+    var airbandPauseOnScreenLock: Bool
+    var airbandIdleTimeout: AirbandIdleTimeout
+    var airbandDeferReleaseWhilePlaying: Bool
+    var airbandShowMenuBarBadge: Bool
+    var airbandSelectedOutputUID: String?
+
     static let `default` = AppSettings()
 
     init(
@@ -188,7 +218,16 @@ struct AppSettings: Codable, Equatable, Sendable {
         llmBaseURL: String = "https://api.openai.com/v1",
         llmModel: String = "gpt-4o-mini",
         llmPreset: LLMRewritePreset = .lightClean,
-        llmCustomPrompt: String = ""
+        llmCustomPrompt: String = "",
+        airbandEnabled: Bool = false,
+        airbandPrewarmMic: Bool = true,
+        airbandAutoEnableOnConnect: Bool = true,
+        airbandPauseOnSleep: Bool = true,
+        airbandPauseOnScreenLock: Bool = false,
+        airbandIdleTimeout: AirbandIdleTimeout = .tenMinutes,
+        airbandDeferReleaseWhilePlaying: Bool = true,
+        airbandShowMenuBarBadge: Bool = false,
+        airbandSelectedOutputUID: String? = nil
     ) {
         self.gatewayBaseURL = gatewayBaseURL
         self.sttModel = sttModel
@@ -213,6 +252,15 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.llmModel = llmModel
         self.llmPreset = llmPreset
         self.llmCustomPrompt = llmCustomPrompt
+        self.airbandEnabled = airbandEnabled
+        self.airbandPrewarmMic = airbandPrewarmMic
+        self.airbandAutoEnableOnConnect = airbandAutoEnableOnConnect
+        self.airbandPauseOnSleep = airbandPauseOnSleep
+        self.airbandPauseOnScreenLock = airbandPauseOnScreenLock
+        self.airbandIdleTimeout = airbandIdleTimeout
+        self.airbandDeferReleaseWhilePlaying = airbandDeferReleaseWhilePlaying
+        self.airbandShowMenuBarBadge = airbandShowMenuBarBadge
+        self.airbandSelectedOutputUID = airbandSelectedOutputUID
     }
 
     init(from decoder: Decoder) throws {
@@ -245,6 +293,16 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.llmModel = try container.decodeIfPresent(String.self, forKey: .llmModel) ?? defaults.llmModel
         self.llmPreset = try container.decodeIfPresent(LLMRewritePreset.self, forKey: .llmPreset) ?? defaults.llmPreset
         self.llmCustomPrompt = try container.decodeIfPresent(String.self, forKey: .llmCustomPrompt) ?? defaults.llmCustomPrompt
+
+        self.airbandEnabled = try container.decodeIfPresent(Bool.self, forKey: .airbandEnabled) ?? defaults.airbandEnabled
+        self.airbandPrewarmMic = try container.decodeIfPresent(Bool.self, forKey: .airbandPrewarmMic) ?? defaults.airbandPrewarmMic
+        self.airbandAutoEnableOnConnect = try container.decodeIfPresent(Bool.self, forKey: .airbandAutoEnableOnConnect) ?? defaults.airbandAutoEnableOnConnect
+        self.airbandPauseOnSleep = try container.decodeIfPresent(Bool.self, forKey: .airbandPauseOnSleep) ?? defaults.airbandPauseOnSleep
+        self.airbandPauseOnScreenLock = try container.decodeIfPresent(Bool.self, forKey: .airbandPauseOnScreenLock) ?? defaults.airbandPauseOnScreenLock
+        self.airbandIdleTimeout = try container.decodeIfPresent(AirbandIdleTimeout.self, forKey: .airbandIdleTimeout) ?? defaults.airbandIdleTimeout
+        self.airbandDeferReleaseWhilePlaying = try container.decodeIfPresent(Bool.self, forKey: .airbandDeferReleaseWhilePlaying) ?? defaults.airbandDeferReleaseWhilePlaying
+        self.airbandShowMenuBarBadge = try container.decodeIfPresent(Bool.self, forKey: .airbandShowMenuBarBadge) ?? defaults.airbandShowMenuBarBadge
+        self.airbandSelectedOutputUID = try container.decodeIfPresent(String.self, forKey: .airbandSelectedOutputUID)
     }
 
     /// Combines custom glossary terms and `sttPromptSuffix` into the `prompt` field

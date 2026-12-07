@@ -9,8 +9,15 @@ struct VoiceInputApp: App {
         MenuBarExtra {
             MenuBarPopoverView(coordinator: appDelegate.coordinator)
         } label: {
-            Image(systemName: menuBarSymbolName)
-                .symbolRenderingMode(.hierarchical)
+            HStack(spacing: 3) {
+                Image(systemName: menuBarSymbolName)
+                    .symbolRenderingMode(.hierarchical)
+                if appDelegate.coordinator.settings.airbandShowMenuBarBadge,
+                   let badge = appDelegate.coordinator.airband.menuBarBadgeText {
+                    Text(badge)
+                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                }
+            }
         }
         .menuBarExtraStyle(.window)
 
@@ -28,6 +35,10 @@ struct VoiceInputApp: App {
         case .transcribing, .polishing:
             return "ellipsis.circle"
         default:
+            if case .activeLowOrDegraded(let rate) = appDelegate.coordinator.airband.state,
+               rate > 0, rate <= 16_000 {
+                return "waveform.badge.exclamationmark"
+            }
             return "waveform"
         }
     }
@@ -40,7 +51,8 @@ final class VoiceInputAppDelegate: NSObject, NSApplicationDelegate {
     private var previewWindow: NSWindow?
 
     override init() {
-        let coordinator = AppCoordinator.makeLive()
+        let isXCTest = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        let coordinator = isXCTest ? AppCoordinator.makeTestHost() : AppCoordinator.makeLive()
         self.coordinator = coordinator
         self.hudController = FloatingHUDController(coordinator: coordinator)
         super.init()
@@ -96,6 +108,14 @@ final class VoiceInputAppDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor [weak self] in
             await self?.coordinator.refreshPermissions()
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+              !coordinator.isPreviewMode else {
+            return
+        }
+        coordinator.shutdownForTermination()
     }
 
     // MARK: - Deterministic Visual Verification Previews
@@ -218,6 +238,36 @@ final class VoiceInputAppDelegate: NSObject, NSApplicationDelegate {
             AudioDeviceInfo(uid: "builtin-mic", name: "MacBook Pro 麦克风", isDefault: true),
             AudioDeviceInfo(uid: "airpods-pro", name: "AirPods Pro", isDefault: false)
         ]
+        let previewAirPods = BluetoothHeadsetDevice(
+            outputDeviceID: 201,
+            inputDeviceID: 202,
+            name: "Shawn’s AirPods Pro 3",
+            outputUID: "AA-BB-CC-DD:output",
+            modelUID: "2027 4c",
+            transportType: 0x626C_7565, // 'blue'
+            stereoHFPSupported: true,
+            stereoHFPAllowed: true,
+            stereoHFPEnabled: true,
+            formatSettable: true,
+            currentProfileRaw: BluetoothAudioProfile.sco.rawValue,
+            nominalSampleRate: 48_000,
+            isOutputRunning: false,
+            isInputRunning: true,
+            isDefaultOutput: true
+        )
+        coordinator.settings.airbandEnabled = true
+        coordinator.airband.seedPreview(
+            headsets: [previewAirPods],
+            selectedHeadset: previewAirPods,
+            state: .activeHighStereo,
+            isEnabled: true,
+            isKeeperHolding: true,
+            eventLogs: [
+                "[17:30:01.120] Engaging High Stereo HFP on Shawn’s AirPods Pro 3 (output=201, input=202)",
+                "[17:30:01.210] StereoHFP: set btfo=1 on device 201",
+                "[17:30:01.390] InputKeeper: holding input device 202 with zero-stream IOProc"
+            ]
+        )
         coordinator.history = [
             TranscriptEntry(
                 createdAt: Date().addingTimeInterval(-120),

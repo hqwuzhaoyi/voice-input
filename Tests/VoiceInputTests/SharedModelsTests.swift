@@ -23,6 +23,15 @@ final class SharedModelsTests: XCTestCase {
         XCTAssertEqual(settings.llmBaseURL, "https://api.openai.com/v1")
         XCTAssertEqual(settings.llmModel, "gpt-4o-mini")
         XCTAssertEqual(settings.llmPreset, .lightClean)
+        XCTAssertFalse(settings.airbandEnabled)
+        XCTAssertTrue(settings.airbandPrewarmMic)
+        XCTAssertTrue(settings.airbandAutoEnableOnConnect)
+        XCTAssertTrue(settings.airbandPauseOnSleep)
+        XCTAssertFalse(settings.airbandPauseOnScreenLock)
+        XCTAssertEqual(settings.airbandIdleTimeout, .tenMinutes)
+        XCTAssertTrue(settings.airbandDeferReleaseWhilePlaying)
+        XCTAssertFalse(settings.airbandShowMenuBarBadge)
+        XCTAssertNil(settings.airbandSelectedOutputUID)
         XCTAssertNil(settings.effectiveSTTPrompt)
 
         settings.customVocabulary = ["voice-gateway", "  MiniMax ", ""]
@@ -44,6 +53,15 @@ final class SharedModelsTests: XCTestCase {
         settings.enableLLMRewrite = true
         settings.llmPreset = .custom
         settings.llmCustomPrompt = "保持技术名词英文原样。"
+        settings.airbandEnabled = true
+        settings.airbandPrewarmMic = false
+        settings.airbandAutoEnableOnConnect = false
+        settings.airbandPauseOnSleep = false
+        settings.airbandPauseOnScreenLock = true
+        settings.airbandIdleTimeout = .thirtyMinutes
+        settings.airbandDeferReleaseWhilePlaying = false
+        settings.airbandShowMenuBarBadge = true
+        settings.airbandSelectedOutputUID = "AA-BB:output"
 
         let encoded = try JSONEncoder().encode(settings)
         let decoded = try JSONDecoder().decode(AppSettings.self, from: encoded)
@@ -52,8 +70,12 @@ final class SharedModelsTests: XCTestCase {
         XCTAssertEqual(decoded.realtimeModel, "gpt-realtime-2.1")
         XCTAssertFalse(decoded.realtimeFallbackToHTTP)
         XCTAssertEqual(decoded.effectiveLLMSystemPrompt, "保持技术名词英文原样。")
+        XCTAssertTrue(decoded.airbandEnabled)
+        XCTAssertEqual(decoded.airbandIdleTimeout, .thirtyMinutes)
+        XCTAssertTrue(decoded.airbandShowMenuBarBadge)
+        XCTAssertEqual(decoded.airbandSelectedOutputUID, "AA-BB:output")
 
-        // Partial JSON missing new Realtime keys should cleanly fall back to defaults
+        // Partial JSON missing new Realtime & Airband keys should cleanly fall back to defaults
         let partialData = Data(#"{"gatewayBaseURL":"http://100.64.0.1:8091"}"#.utf8)
         let partialDecoded = try JSONDecoder().decode(AppSettings.self, from: partialData)
         XCTAssertEqual(partialDecoded.gatewayBaseURL, "http://100.64.0.1:8091")
@@ -62,6 +84,10 @@ final class SharedModelsTests: XCTestCase {
         XCTAssertEqual(partialDecoded.realtimeModel, "gpt-realtime-2.1-mini")
         XCTAssertTrue(partialDecoded.realtimeFallbackToHTTP)
         XCTAssertTrue(partialDecoded.enableFnHoldToTalk)
+        XCTAssertFalse(partialDecoded.airbandEnabled)
+        XCTAssertTrue(partialDecoded.airbandAutoEnableOnConnect)
+        XCTAssertTrue(partialDecoded.airbandPrewarmMic)
+        XCTAssertEqual(partialDecoded.airbandIdleTimeout, .tenMinutes)
     }
 
     func testTranscriptEntryCodableAndHUDStates() throws {

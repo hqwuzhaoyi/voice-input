@@ -50,18 +50,20 @@ enum VoiceInputFormatting {
 /// Settings navigation sections shared between `AppCoordinator` and `SettingsWindowView`.
 enum SettingsTab: String, CaseIterable, Identifiable, Hashable, Sendable {
     case general
+    case headset
     case gateway
     case vocabularyAndLLM
     case history
     case permissions
 
-    static let primaryTabs: [SettingsTab] = [.general, .gateway, .vocabularyAndLLM, .history]
+    static let primaryTabs: [SettingsTab] = [.general, .headset, .gateway, .vocabularyAndLLM, .history]
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .general: return "常规"
+        case .headset: return "耳机"
         case .gateway: return "服务"
         case .vocabularyAndLLM: return "润色"
         case .history: return "历史"
@@ -72,6 +74,7 @@ enum SettingsTab: String, CaseIterable, Identifiable, Hashable, Sendable {
     var systemImage: String {
         switch self {
         case .general: return "slider.horizontal.3"
+        case .headset: return "airpodspro"
         case .gateway: return "network"
         case .vocabularyAndLLM: return "text.badge.checkmark"
         case .history: return "clock"

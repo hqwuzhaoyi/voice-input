@@ -284,6 +284,33 @@ final class AppCoordinatorTests: XCTestCase {
         XCTAssertEqual(deps.updater.installCalls, 1)
         XCTAssertEqual(deps.terminateCalls, 1)
     }
+
+    // MARK: - 8. Airband Settings Sync & Clean Termination
+
+    func testAirbandSettingsSyncAndAutoEnablePersistence() async throws {
+        let deps = MockDependencies()
+        var settings = AppSettings.default
+        settings.airbandEnabled = false
+        settings.airbandPrewarmMic = true
+        deps.settingsStore.stored = settings
+
+        let coordinator = deps.makeCoordinator()
+        XCTAssertFalse(coordinator.airband.isEnabled)
+        XCTAssertTrue(coordinator.airband.prewarmMic)
+
+        coordinator.settings.airbandPrewarmMic = false
+        coordinator.settings.airbandIdleTimeout = .thirtyMinutes
+        XCTAssertFalse(coordinator.airband.prewarmMic)
+        XCTAssertEqual(coordinator.airband.idleTimeout, .thirtyMinutes)
+        XCTAssertEqual(deps.settingsStore.stored.airbandIdleTimeout, .thirtyMinutes)
+
+        coordinator.airband.isEnabled = true
+        coordinator.airband.onAutoEnabled?()
+        XCTAssertTrue(coordinator.settings.airbandEnabled)
+        XCTAssertTrue(deps.settingsStore.stored.airbandEnabled)
+
+        coordinator.shutdownForTermination()
+    }
 }
 
 // MARK: - Swift 6 Protocol Mocks

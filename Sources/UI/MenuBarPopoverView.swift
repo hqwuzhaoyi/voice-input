@@ -180,6 +180,12 @@ struct MenuBarPopoverView: View {
                 PopoverLanguageMenu(language: $coordinator.settings.language)
                 PopoverPolishToggle(isOn: $coordinator.settings.enableLLMRewrite)
             }
+
+            if coordinator.airband.shouldShowInPopover {
+                PopoverAirbandControl(coordinator: coordinator) {
+                    openSettingsTab(.headset)
+                }
+            }
         }
     }
 
@@ -496,6 +502,169 @@ private struct PopoverPolishToggle: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+    }
+}
+
+private struct PopoverAirbandControl: View {
+    @Bindable var coordinator: AppCoordinator
+    let onOpenHeadsetSettings: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var airband: AirbandController {
+        coordinator.airband
+    }
+
+    private var isOn: Bool {
+        coordinator.settings.airbandEnabled
+    }
+
+    private var statusColor: Color {
+        switch airband.state {
+        case .activeHighStereo:
+            return VoiceInputTheme.emerald
+        case .activeLowOrDegraded, .pendingAudioPause, .blockedByBluetoothHID:
+            return VoiceInputTheme.warning
+        default:
+            return .secondary
+        }
+    }
+
+    private var headsetSymbol: String {
+        airband.selectedHeadset?.symbolName ?? "airpodspro"
+    }
+
+    private var headsetName: String {
+        airband.selectedHeadset?.name ?? "AirPods"
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                if airband.headsets.count > 1 {
+                    Menu {
+                        ForEach(airband.headsets) { device in
+                            Button {
+                                coordinator.settings.airbandSelectedOutputUID = device.outputUID
+                            } label: {
+                                HStack {
+                                    Text(device.name)
+                                    if device.outputUID == airband.selectedHeadset?.outputUID {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                        Divider()
+                        Button("耳机设置…", action: onOpenHeadsetSettings)
+                    } label: {
+                        headsetLabel(showChevron: true)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                } else {
+                    Button(action: onOpenHeadsetSettings) {
+                        headsetLabel(showChevron: false)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer(minLength: 4)
+
+                if airband.state.isTransitioning {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+
+                Text(airband.state.shortBadgeText)
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(statusColor)
+                    .lineLimit(1)
+
+                Button {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                        coordinator.settings.airbandEnabled.toggle()
+                    }
+                } label: {
+                    ZStack(alignment: isOn ? .trailing : .leading) {
+                        Capsule(style: .circular)
+                            .fill(isOn ? Color.primary.opacity(0.82) : Color.primary.opacity(0.16))
+                            .frame(width: 24, height: 14)
+
+                        Circle()
+                            .fill((colorScheme == .dark && isOn) ? Color.black : Color.white)
+                            .frame(width: 10, height: 10)
+                            .padding(2)
+                    }
+                    .opacity(airband.canToggle ? 1 : 0.45)
+                }
+                .buttonStyle(.plain)
+                .disabled(!airband.canToggle)
+                .help("48 kHz 高品质立体声与即时麦克风")
+            }
+            .padding(.horizontal, 9)
+            .frame(minHeight: 30)
+
+            if let notice = airband.contextualNotice {
+                Rectangle()
+                    .fill(VoiceInputTheme.hairlineBorder)
+                    .frame(height: 1)
+
+                HStack(spacing: 5) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(VoiceInputTheme.warning)
+
+                    Text(notice)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    if airband.needsMicrophonePermissionNotice {
+                        Button("授权") {
+                            coordinator.openSystemSettings(for: .microphone)
+                        }
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(VoiceInputTheme.warning)
+                    }
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(isHovered ? VoiceInputTheme.hoverFill : VoiceInputTheme.subtleSurface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(VoiceInputTheme.hairlineBorder, lineWidth: 1)
+        )
+        .onHover { isHovered = $0 }
+    }
+
+    private func headsetLabel(showChevron: Bool) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: headsetSymbol)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(statusColor)
+
+            Text(headsetName)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            if showChevron {
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .contentShape(Rectangle())
     }
 }
 

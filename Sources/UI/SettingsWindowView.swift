@@ -45,6 +45,8 @@ struct SettingsWindowView: View {
                 switch coordinator.selectedSettingsTab {
                 case .general:
                     GeneralSettingsTab(coordinator: coordinator)
+                case .headset:
+                    HeadsetSettingsTab(coordinator: coordinator)
                 case .gateway:
                     GatewaySettingsTab(coordinator: coordinator)
                 case .vocabularyAndLLM:
@@ -525,7 +527,296 @@ private struct SoftwareUpdateGroup: View {
     }
 }
 
-// MARK: - 2. Gateway & Recognition (服务)
+// MARK: - 2. Headset / Airband (耳机)
+
+private struct HeadsetSettingsTab: View {
+    @Bindable var coordinator: AppCoordinator
+
+    private var airband: AirbandController {
+        coordinator.airband
+    }
+
+    private var statusColor: Color {
+        switch airband.state {
+        case .activeHighStereo:
+            return VoiceInputTheme.emerald
+        case .activeLowOrDegraded, .pendingAudioPause, .blockedByBluetoothHID, .pendingMicReset:
+            return VoiceInputTheme.warning
+        case .off, .noSupportedDevice, .enabling, .disabling, .pausedForIdleOrLock:
+            return .secondary
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                SettingsGroup(
+                    title: "蓝牙耳机",
+                    footer: "支持 AirPods Pro 2+、AirPods 4 与 AirPods Max 2（macOS 26+ Apple Silicon）。"
+                ) {
+                    HStack(spacing: 10) {
+                        Image(systemName: airband.selectedHeadset?.symbolName ?? "airpodspro")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(statusColor)
+                            .frame(width: 22)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(airband.selectedHeadset?.name ?? "未连接支持的 AirPods")
+                                .font(.system(size: 13, weight: .medium))
+                                .lineLimit(1)
+
+                            Text(airband.deviceSubtitle)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        if airband.state.isTransitioning {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+
+                        Text(airband.state.badgeText)
+                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(statusColor)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                Capsule(style: .circular)
+                                    .fill(statusColor.opacity(0.12))
+                            )
+
+                        Toggle("", isOn: $coordinator.settings.airbandEnabled)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .disabled(!airband.canToggle)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+
+                    if let notice = airband.contextualNotice {
+                        InsetDivider()
+
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(VoiceInputTheme.warning)
+
+                            Text(notice)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+
+                            Spacer(minLength: 8)
+
+                            if airband.needsMicrophonePermissionNotice {
+                                Button("打开设置") {
+                                    coordinator.openSystemSettings(for: .microphone)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                    }
+
+                    if airband.headsets.count > 1 {
+                        InsetDivider()
+
+                        SettingsRow(title: "目标耳机") {
+                            Picker("目标耳机", selection: Binding(
+                                get: {
+                                    coordinator.settings.airbandSelectedOutputUID
+                                        ?? airband.selectedHeadset?.outputUID
+                                        ?? ""
+                                },
+                                set: { newUID in
+                                    coordinator.settings.airbandSelectedOutputUID = newUID.isEmpty ? nil : newUID
+                                }
+                            )) {
+                                ForEach(airband.headsets) { device in
+                                    Text(device.name).tag(device.outputUID)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 210)
+                        }
+                    }
+                } headerAccessory: {
+                    Button {
+                        airband.refreshDevices()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("刷新蓝牙耳机状态")
+                }
+
+                SettingsGroup(title: "高品质立体声") {
+                    SettingsRow(
+                        title: "即时麦克风（<100ms）",
+                        note: airband.isKeeperHolding ? "链路已预热" : nil
+                    ) {
+                        Toggle("", isOn: $coordinator.settings.airbandPrewarmMic)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+
+                    InsetDivider()
+
+                    SettingsRow(title: "连接时自动启用") {
+                        Toggle("", isOn: $coordinator.settings.airbandAutoEnableOnConnect)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+
+                    InsetDivider()
+
+                    SettingsRow(title: "在菜单栏显示采样率") {
+                        Toggle("", isOn: $coordinator.settings.airbandShowMenuBarBadge)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+                }
+
+                SettingsGroup(title: "省电与暂停") {
+                    SettingsRow(title: "闲置时暂停") {
+                        Picker("闲置时暂停", selection: $coordinator.settings.airbandIdleTimeout) {
+                            ForEach(AirbandIdleTimeout.allCases) { option in
+                                Text(option.displayName).tag(option)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 130)
+                    }
+
+                    if coordinator.settings.airbandIdleTimeout != .never {
+                        InsetDivider()
+
+                        SettingsRow(title: "播放时保持启用") {
+                            Toggle("", isOn: $coordinator.settings.airbandDeferReleaseWhilePlaying)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                        }
+                    }
+
+                    InsetDivider()
+
+                    SettingsRow(title: "睡眠时暂停") {
+                        Toggle("", isOn: $coordinator.settings.airbandPauseOnSleep)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+
+                    InsetDivider()
+
+                    SettingsRow(title: "锁定屏幕时暂停") {
+                        Toggle("", isOn: $coordinator.settings.airbandPauseOnScreenLock)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+                }
+
+                SettingsGroup(title: "协议诊断") {
+                    if let device = airband.selectedHeadset {
+                        diagnosticValueRow(title: "配置文件", value: device.profileLabel)
+                        InsetDivider()
+                        diagnosticValueRow(title: "采样率", value: device.formattedSampleRate)
+                        InsetDivider()
+                        diagnosticValueRow(title: "HAL 标志位", value: device.halFlagsSummary)
+                        InsetDivider()
+                        diagnosticValueRow(
+                            title: "设备 ID",
+                            value: "out \(device.outputDeviceID) · in \(device.inputDeviceID.map(String.init) ?? "—")"
+                        )
+
+                        if !airband.connectedHIDDevices.isEmpty {
+                            InsetDivider()
+                            diagnosticValueRow(
+                                title: "蓝牙 HID",
+                                value: airband.connectedHIDDevices.joined(separator: "、")
+                            )
+                        }
+                    } else {
+                        Text("连接蓝牙耳机后显示 CoreAudio HAL 状态")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.tertiary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                    }
+                }
+
+                SettingsGroup(title: "Airband 日志") {
+                    if airband.eventLogs.isEmpty {
+                        Text("暂无日志")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.tertiary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                    } else {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 4) {
+                                ForEach(Array(airband.eventLogs.enumerated()), id: \.offset) { _, line in
+                                    Text(line)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.primary)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                            .padding(10)
+                        }
+                        .frame(maxHeight: 130)
+                    }
+                } headerAccessory: {
+                    if !airband.eventLogs.isEmpty {
+                        HStack(spacing: 8) {
+                            CopyFeedbackButton(
+                                textToCopy: airband.eventLogs.joined(separator: "\n"),
+                                compact: true
+                            )
+
+                            Button {
+                                airband.clearEventLog()
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("清空 Airband 日志")
+                        }
+                    }
+                }
+            }
+            .padding(20)
+        }
+    }
+
+    private func diagnosticValueRow(title: String, value: String) -> some View {
+        SettingsRow(title: title) {
+            Text(value)
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+        }
+    }
+}
+
+// MARK: - 3. Gateway & Recognition (服务)
 
 private struct GatewaySettingsTab: View {
     @Bindable var coordinator: AppCoordinator

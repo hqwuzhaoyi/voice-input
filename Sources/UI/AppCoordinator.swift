@@ -67,6 +67,7 @@ final class AppCoordinator {
     private let historyStore: any HistoryStoring
     private let updateService: (any AppUpdateServicing)?
     private let onTerminateForUpdate: (@MainActor () -> Void)?
+    let airband: AirbandController
 
     private let onSoundStart: (@Sendable () -> Void)?
     private let onSoundStop: (@Sendable () -> Void)?
@@ -111,6 +112,7 @@ final class AppCoordinator {
         keychain: any KeychainStoring,
         settingsStore: any SettingsStoring,
         historyStore: any HistoryStoring,
+        airband: AirbandController = .makeInactive(),
         updateService: (any AppUpdateServicing)? = nil,
         onTerminateForUpdate: (@MainActor () -> Void)? = nil,
         onSoundStart: (@Sendable () -> Void)? = nil,
@@ -131,6 +133,7 @@ final class AppCoordinator {
         self.keychain = keychain
         self.settingsStore = settingsStore
         self.historyStore = historyStore
+        self.airband = airband
         self.updateService = updateService
         self.onTerminateForUpdate = onTerminateForUpdate
         self.currentAppVersion = updateService?.currentVersionString
@@ -150,6 +153,16 @@ final class AppCoordinator {
         self.gatewayAPIKey = (try? keychain.read(key: .gatewayAPIKey)) ?? ""
         self.llmAPIKey = (try? keychain.read(key: .llmAPIKey)) ?? ""
         self.isBootstrapping = false
+
+        airband.applySettings(self.settings)
+        airband.onAutoEnabled = { [weak self] in
+            guard let self, !self.settings.airbandEnabled else { return }
+            self.settings.airbandEnabled = true
+        }
+        airband.onHeadsetsChanged = { [weak self] in
+            guard let self, !self.isPreviewMode else { return }
+            Task { await self.refreshDevices() }
+        }
     }
 
     // MARK: - Lifecycle
@@ -189,6 +202,11 @@ final class AppCoordinator {
         cancelActiveRecordingTasks()
         autoDismissTask?.cancel()
         autoDismissTask = nil
+    }
+
+    func shutdownForTermination() {
+        shutdown()
+        airband.shutdownForTermination()
     }
 
     // MARK: - Hotkey & Manual Dictation Actions
@@ -878,6 +896,7 @@ final class AppCoordinator {
     func refreshPermissions() async {
         let snapshot = await hotkeyService.currentPermissions()
         permissions = snapshot
+        airband.handleMicrophonePermissionUpdated()
         if snapshot.inputMonitoring && !hotkeyEngineRunning && !isPreviewMode {
             await startHotkeyEngineIfPossible()
         }
@@ -929,6 +948,7 @@ final class AppCoordinator {
     private func handleSettingsDidChange(from oldValue: AppSettings, to newValue: AppSettings) {
         settingsStore.save(newValue)
         Task { await hotkeyService.updateConfiguration(newValue) }
+        airband.applySettings(newValue)
 
         if newValue.launchAtLogin != oldValue.launchAtLogin {
             syncLaunchAtLogin(newValue.launchAtLogin)
