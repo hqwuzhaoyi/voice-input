@@ -961,6 +961,70 @@ final class HighStereoTransitionTests: XCTestCase {
         XCTAssertEqual(callbackCount, 1)
         XCTAssertEqual(controller.menuBarBadgeText, "48k")
     }
+
+    func testSuspendAndResumeKeeperForRecordingPreservesHighStereo() async throws {
+        var settings = AppSettings.default
+        settings.airbandEnabled = false
+        settings.airbandAutoEnableOnConnect = false
+        settings.airbandPrewarmMic = true
+
+        let controller = AirbandController(
+            hardware: hardware,
+            inputKeeper: keeper,
+            timing: Self.timing,
+            volumeConfig: Self.fastVolumeConfig,
+            micAuthorization: { .authorized },
+            integratesWithSystem: false,
+            startMonitoring: true,
+            hidLister: FakeHIDLister(),
+            initialSettings: settings
+        )
+        try await waitUntilAsync("first device scan") { controller.selectedHeadset != nil }
+
+        controller.isEnabled = true
+        try await waitUntilAsync("engaged with keeper holding") {
+            controller.state == .activeHighStereo && controller.isKeeperHolding && self.keeper.isHolding
+        }
+
+        await controller.suspendKeeperForRecording()
+        XCTAssertFalse(keeper.isHolding)
+        XCTAssertFalse(controller.isKeeperHolding)
+        XCTAssertEqual(controller.state, .activeHighStereo)
+        XCTAssertEqual(hardware.btfoWrites, [1], "suspending keeper for recording must not release btfo=1")
+
+        // Listener storms while recording must not restart InputKeeper.
+        hardware.fireListeners()
+        controller.refreshDevices()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertFalse(keeper.isHolding)
+        XCTAssertFalse(controller.isKeeperHolding)
+        XCTAssertEqual(hardware.btfoWrites, [1])
+
+        controller.resumeKeeperAfterRecording()
+        try await waitUntilAsync("keeper resumed after recording") {
+            controller.isKeeperHolding && self.keeper.isHolding
+        }
+        XCTAssertEqual(hardware.btfoWrites, [1])
+        controller.shutdownForTermination()
+    }
+
+    @MainActor
+    private func waitUntilAsync(
+        _ description: String,
+        timeout: TimeInterval = 5,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ condition: () -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            if Date() > deadline {
+                XCTFail("Timed out waiting: \(description)", file: file, line: line)
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
 }
 
 // MARK: - Bluetooth HID Blocking Tests

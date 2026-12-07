@@ -311,6 +311,87 @@ final class AppCoordinatorTests: XCTestCase {
 
         coordinator.shutdownForTermination()
     }
+
+    func testRecordingSuspendsAndResumesAirbandKeeper() async throws {
+        let hardware = ScriptedHeadsetHardware()
+        let keeper = RecordingInputKeeper(hardware: hardware)
+        var volume = StereoHFPTransitionConfig.default
+        volume.fadeOutDuration = 0.01
+        volume.fadeOutSteps = 2
+        volume.fadeOutMaxDuration = 0.02
+        volume.postFadeOutSettle = 0
+        volume.entryFadeInDuration = 0.01
+        volume.entryFadeInSteps = 2
+        volume.entrySettleDelay = 0.05
+        volume.volumeSyncInterval = 0.01
+        volume.volumeSyncTimeout = 0.1
+        volume.rebalanceCheckDelays = []
+
+        var timing = HighStereoTimingConfig.default
+        timing.audioPauseRecheckDelay = 0.03
+        timing.postEngageRefreshDelays = []
+
+        let deps = MockDependencies()
+        var settings = AppSettings.default
+        settings.airbandEnabled = true
+        settings.airbandPrewarmMic = true
+        settings.airbandAutoEnableOnConnect = true
+        deps.settingsStore.stored = settings
+
+        let airband = AirbandController(
+            hardware: hardware,
+            inputKeeper: keeper,
+            timing: timing,
+            volumeConfig: volume,
+            micAuthorization: { .authorized },
+            integratesWithSystem: false,
+            startMonitoring: true,
+            hidLister: FakeHIDLister(),
+            initialSettings: settings
+        )
+        let coordinator = deps.makeCoordinator(airband: airband)
+        await coordinator.start()
+
+        let deadline = Date().addingTimeInterval(3)
+        while !(airband.state == .activeHighStereo && keeper.isHolding) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(keeper.isHolding)
+
+        let keeperStoppedFlag = OSAllocatedUnfairLock(initialState: false)
+        deps.audio.onStartRecording = {
+            let stopped = !keeper.isHolding
+            keeperStoppedFlag.withLock { $0 = stopped }
+        }
+
+        await coordinator.handleHotkeyEvent(.holdStarted)
+        XCTAssertTrue(
+            keeperStoppedFlag.withLock { $0 },
+            "InputKeeper must be released before AVAudioEngine starts recording"
+        )
+        XCTAssertFalse(keeper.isHolding)
+        XCTAssertEqual(hardware.btfoWrites, [1])
+
+        await coordinator.handleHotkeyEvent(.holdEnded)
+        let resumeDeadline = Date().addingTimeInterval(3)
+        while !keeper.isHolding && Date() < resumeDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(keeper.isHolding)
+        XCTAssertEqual(hardware.btfoWrites, [1])
+
+        // Also verifies cancelRecording resumes InputKeeper.
+        await coordinator.handleHotkeyEvent(.handsFreeToggled)
+        XCTAssertFalse(keeper.isHolding)
+        await coordinator.handleHotkeyEvent(.cancelPressed)
+        let cancelResumeDeadline = Date().addingTimeInterval(3)
+        while !keeper.isHolding && Date() < cancelResumeDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(keeper.isHolding)
+
+        coordinator.shutdownForTermination()
+    }
 }
 
 // MARK: - Swift 6 Protocol Mocks
@@ -329,7 +410,7 @@ private final class MockDependencies {
     let updater = MockAppUpdateService()
     var terminateCalls = 0
 
-    func makeCoordinator() -> AppCoordinator {
+    func makeCoordinator(airband: AirbandController = .makeInactive()) -> AppCoordinator {
         AppCoordinator(
             audioService: audio,
             hotkeyService: hotkey,
@@ -340,6 +421,7 @@ private final class MockDependencies {
             keychain: keychain,
             settingsStore: settingsStore,
             historyStore: historyStore,
+            airband: airband,
             updateService: updater,
             onTerminateForUpdate: { [weak self] in
                 self?.terminateCalls += 1
@@ -359,12 +441,18 @@ private final class MockAudioRecordingService: AudioRecordingServicing, @uncheck
 
     private struct State: Sendable {
         var didCancel = false
+        var onStartRecording: (@Sendable () -> Void)?
         var result = RecordingResult(
             wavData: Data("RIFFtestWAVEdata".utf8),
             duration: 1.5,
             sampleRate: 16_000,
             byteCount: 48_000
         )
+    }
+
+    var onStartRecording: (@Sendable () -> Void)? {
+        get { lock.withLock { $0.onStartRecording } }
+        set { lock.withLock { $0.onStartRecording = newValue } }
     }
 
     var didCancel: Bool {
@@ -394,7 +482,11 @@ private final class MockAudioRecordingService: AudioRecordingServicing, @uncheck
     }
 
     func startRecording(deviceUID: String?) async throws {
-        lock.withLock { $0.didCancel = false }
+        let hook = lock.withLock {
+            $0.didCancel = false
+            return $0.onStartRecording
+        }
+        hook?()
     }
 
     func stopRecording() async throws -> RecordingResult {

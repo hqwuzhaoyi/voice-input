@@ -7,6 +7,7 @@ import Foundation
 /// dummy IOProc with `kAudioDevicePropertyIOProcStreamUsage` zeroed out for every input and output stream.
 final class InputKeeper: @unchecked Sendable {
     private let lock = NSLock()
+    private let opLock = NSLock()
     private let listenerQueue = DispatchQueue(label: "com.shawn.voiceinput.airband.inputKeeper", qos: .utility)
 
     private var heldDeviceID: AudioDeviceID = 0
@@ -33,6 +34,9 @@ final class InputKeeper: @unchecked Sendable {
 
     @discardableResult
     func startHolding(inputDeviceID: AudioDeviceID) -> Bool {
+        opLock.lock()
+        defer { opLock.unlock() }
+
         lock.lock()
         if heldDeviceID == inputDeviceID && ioProcID != nil {
             lock.unlock()
@@ -40,7 +44,7 @@ final class InputKeeper: @unchecked Sendable {
         }
         lock.unlock()
 
-        stopHolding()
+        stopHoldingLocked()
 
         guard inputDeviceID != 0 else { return false }
 
@@ -97,6 +101,12 @@ final class InputKeeper: @unchecked Sendable {
     }
 
     func stopHolding() {
+        opLock.lock()
+        defer { opLock.unlock() }
+        stopHoldingLocked()
+    }
+
+    private func stopHoldingLocked() {
         lock.lock()
         let deviceID = heldDeviceID
         let procID = ioProcID

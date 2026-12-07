@@ -205,6 +205,7 @@ final class AirbandController {
     @ObservationIgnored private var isScreenLocked = false
     @ObservationIgnored private var isSleeping = false
     @ObservationIgnored private var isIdlePaused = false
+    @ObservationIgnored private var isKeeperSuspendedForRecording = false
 
     @ObservationIgnored private var idleTimer: Timer?
     @ObservationIgnored private var workspaceObservers: [NSObjectProtocol] = []
@@ -467,7 +468,7 @@ final class AirbandController {
     func handleMicrophonePermissionUpdated() {
         let auth = micAuthorization()
         micAuthStatus = auth
-        guard isMonitoringActive else { return }
+        guard isMonitoringActive, !isKeeperSuspendedForRecording else { return }
         if auth == .authorized && isEnabled && prewarmMic && activeBtfoDeviceID != 0 && !engageInFlight {
             startKeeperForCurrentDevice()
         }
@@ -479,10 +480,34 @@ final class AirbandController {
                 guard let self else { return }
                 self.micAuthStatus = self.micAuthorization()
                 AirbandEventLog.shared.log("Microphone permission \(granted ? "granted" : "denied")")
-                if granted && self.isEnabled && self.prewarmMic && self.activeBtfoDeviceID != 0 && !self.engageInFlight {
+                if granted && self.isEnabled && self.prewarmMic && self.activeBtfoDeviceID != 0 && !self.engageInFlight && !self.isKeeperSuspendedForRecording {
                     self.startKeeperForCurrentDevice()
                 }
             }
+        }
+    }
+
+    /// Temporarily releases `InputKeeper`'s zero-stream IOProc during active in-process recording
+    /// without dropping Stereo HFP (`btfo=1`), preventing CoreAudio same-process IOProc contention.
+    func suspendKeeperForRecording() async {
+        isKeeperSuspendedForRecording = true
+        isKeeperHolding = false
+        guard isMonitoringActive else { return }
+        let engineRef = engine
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInteractive).async {
+                engineRef.suspendKeeperForRecording()
+                continuation.resume()
+            }
+        }
+    }
+
+    func resumeKeeperAfterRecording() {
+        isKeeperSuspendedForRecording = false
+        engine.resumeKeeperAfterRecording()
+        guard isMonitoringActive else { return }
+        if isEnabled && prewarmMic && activeBtfoDeviceID != 0 && !engageInFlight && !isPausedForSystemEvent {
+            startKeeperForCurrentDevice()
         }
     }
 
@@ -640,12 +665,14 @@ final class AirbandController {
 
         if keeperDeferredUntilSCO && headset.isInSCO && !engageInFlight {
             keeperDeferredUntilSCO = false
-            if prewarmMic {
+            if prewarmMic && !isKeeperSuspendedForRecording {
                 startKeeperForCurrentDevice()
             }
         }
 
-        recoverFromLowStereoIfNeeded(headset)
+        if !isKeeperSuspendedForRecording {
+            recoverFromLowStereoIfNeeded(headset)
+        }
         recomputeState()
     }
 
@@ -738,7 +765,9 @@ final class AirbandController {
     private func handlePrewarmChanged() {
         guard isMonitoringActive, isEnabled, activeBtfoDeviceID != 0, !engageInFlight else { return }
         if prewarmMic {
-            startKeeperForCurrentDevice()
+            if !isKeeperSuspendedForRecording {
+                startKeeperForCurrentDevice()
+            }
         } else {
             keeperDeferredUntilSCO = false
             engine.stopKeeper { [weak self] in
@@ -766,7 +795,7 @@ final class AirbandController {
 
         // Already engaged (or engaging) on this device
         if activeBtfoDeviceID == outputID {
-            if !engageInFlight && prewarmMic && !isKeeperHolding && headset.isInSCO {
+            if !engageInFlight && prewarmMic && !isKeeperHolding && !isKeeperSuspendedForRecording && headset.isInSCO {
                 startKeeperForCurrentDevice()
             }
             recomputeState()
@@ -808,7 +837,7 @@ final class AirbandController {
         if prewarmMic && inputID != 0 && micAuth == .notDetermined {
             requestMicrophonePermission()
         }
-        let holdInput = prewarmMic && inputID != 0 && micAuth == .authorized
+        let holdInput = prewarmMic && inputID != 0 && micAuth == .authorized && !isKeeperSuspendedForRecording
 
         AirbandEventLog.shared.log("Engaging High Stereo HFP on \(headset.name) (output=\(outputID), input=\(inputID))")
 
@@ -895,6 +924,7 @@ final class AirbandController {
     }
 
     private func startKeeperForCurrentDevice() {
+        guard !isKeeperSuspendedForRecording else { return }
         let outputID = activeBtfoDeviceID
         guard outputID != 0, let inputID = selectedHeadset?.inputDeviceID, inputID != 0 else {
             return
@@ -1138,6 +1168,7 @@ final class AirbandController {
     }
 
     private func checkUserIdle() {
+        guard !isKeeperSuspendedForRecording else { return }
         guard isEnabled, idleTimeout != .never else {
             if isIdlePaused {
                 isIdlePaused = false

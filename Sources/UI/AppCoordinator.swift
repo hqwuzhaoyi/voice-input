@@ -264,6 +264,7 @@ final class AppCoordinator {
         await teardownRealtimeSession()
         cancelActiveRecordingTasks()
         await audioService.cancelRecording()
+        airband.resumeKeeperAfterRecording()
         resetLiveMeters()
         hudState = .idle
     }
@@ -317,18 +318,23 @@ final class AppCoordinator {
         cancelActiveRecordingTasks()
         resetLiveMeters()
 
+        let startBeginUptime = ProcessInfo.processInfo.systemUptime
+        await airband.suspendKeeperForRecording()
+
         do {
             try await audioService.startRecording(deviceUID: settings.selectedInputDeviceUID)
         } catch {
+            airband.resumeKeeperAfterRecording()
             logEvent("启动录音失败: \(error.localizedDescription)")
             if settings.playSoundEffects { onSoundError?() }
             hudState = .error(message: error.localizedDescription, canRetry: false)
             return
         }
 
+        let startElapsedMs = Int(((ProcessInfo.processInfo.systemUptime - startBeginUptime) * 1000).rounded())
         let startedAt = Date()
         hudState = .recording(locked: locked, startedAt: startedAt, liveTranscript: "")
-        logEvent("开始录音（mode=\(settings.transcriptionMode.rawValue), locked=\(locked)）")
+        logEvent("开始录音（mode=\(settings.transcriptionMode.rawValue), locked=\(locked), 启动=\(startElapsedMs)ms）")
         if settings.playSoundEffects { onSoundStart?() }
 
         startLevelStreamMonitor()
@@ -353,8 +359,10 @@ final class AppCoordinator {
         do {
             // Stop first so AudioRecordingService flushes any trailing 24 kHz chunk into pcmChunkStream.
             recording = try await audioService.stopRecording()
+            airband.resumeKeeperAfterRecording()
             logEvent("结束录音: \(String(format: "%.2fs", recording.duration)), \(recording.byteCount) B")
         } catch {
+            airband.resumeKeeperAfterRecording()
             logEvent("停止录音失败: \(error.localizedDescription)")
             pcmForwardTask?.cancel()
             pcmForwardTask = nil
