@@ -61,8 +61,8 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
 
     private let generationLock = NSLock()
     private var latestGeneration: UInt64 = 0
-    private let suspensionLock = NSLock()
-    private var keeperSuspended = false
+    private let recordingLock = NSLock()
+    private var recordingActive = false
 
     /// Confined to `queue`: the device we sent btfo=1 to and haven't released yet.
     private var engagedOutputID: AudioDeviceID = 0
@@ -91,19 +91,15 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
         generationLock.withLock { latestGeneration == generation }
     }
 
-    var isKeeperSuspended: Bool {
-        suspensionLock.withLock { keeperSuspended }
+    var isRecordingActive: Bool {
+        recordingLock.withLock { recordingActive }
     }
 
-    /// Immediately tears down `InputKeeper` off `hardwareQueue` so in-process `AVAudioEngine` capture
-    /// can open the shared Bluetooth input device without colliding with our zero-stream IOProc.
-    func suspendKeeperForRecording() {
-        suspensionLock.withLock { keeperSuspended = true }
-        keeper.stopHolding()
-    }
-
-    func resumeKeeperAfterRecording() {
-        suspensionLock.withLock { keeperSuspended = false }
+    /// Marks whether in-process dictation recording is active without stopping an already-warm `InputKeeper`.
+    /// When `active == true`, deferred `InputKeeper` starts are suppressed so fallback `AVAudioEngine`
+    /// captures do not contend with a newly starting IOProc mid-session.
+    func setRecordingActive(_ active: Bool) {
+        recordingLock.withLock { recordingActive = active }
     }
 
     func engage(
@@ -133,7 +129,7 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
     /// Start InputKeeper on an already engaged device, only once it's in 'tsco'.
     func startKeeper(outputID: AudioDeviceID, inputID: AudioDeviceID, completion: @escaping @Sendable (Bool) -> Void) {
         queue.async { [self] in
-            guard !isKeeperSuspended,
+            guard !isRecordingActive,
                   engagedOutputID == outputID, inputID != 0,
                   hardware.currentAudioProfile(outputID) == BluetoothAudioProfile.sco.rawValue
             else {
@@ -141,7 +137,7 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
                 return
             }
             let held = keeper.startHolding(inputDeviceID: inputID)
-            if held && isKeeperSuspended {
+            if held && isRecordingActive {
                 keeper.stopHolding()
                 completion(false)
                 return
@@ -193,11 +189,11 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
 
         let profile = hardware.currentAudioProfile(outputID)
         if engagedOutputID == outputID && profile == BluetoothAudioProfile.sco.rawValue {
-            guard holdInput && inputID != 0 && !isKeeperSuspended else {
+            guard holdInput && inputID != 0 && !isRecordingActive else {
                 return .engaged(keeperHolding: false, reachedSCO: true)
             }
             let held = keeper.startHolding(inputDeviceID: inputID)
-            if held && isKeeperSuspended {
+            if held && isRecordingActive {
                 keeper.stopHolding()
                 return .engaged(keeperHolding: false, reachedSCO: true)
             }
@@ -250,11 +246,11 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
         sleep(timing.postSCOSettle)
         guard isCurrent(generation) else { return .cancelled }
 
-        guard holdInput && inputID != 0 && !isKeeperSuspended else {
+        guard holdInput && inputID != 0 && !isRecordingActive else {
             return .engaged(keeperHolding: false, reachedSCO: true)
         }
         let held = keeper.startHolding(inputDeviceID: inputID)
-        if held && isKeeperSuspended {
+        if held && isRecordingActive {
             keeper.stopHolding()
             return .engaged(keeperHolding: false, reachedSCO: true)
         }

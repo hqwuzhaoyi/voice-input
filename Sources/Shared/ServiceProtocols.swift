@@ -48,6 +48,9 @@ protocol AudioRecordingServicing: Sendable {
     /// for Realtime WebSocket streaming.
     var pcmChunkStream: AsyncStream<AudioPCMChunk> { get }
 
+    /// Optional diagnostic description of the most recently started capture path (e.g. "直通预热/48kHz").
+    var lastCapturePathDescription: String { get }
+
     /// Lists available audio input devices and marks the system default input.
     func availableInputDevices() async -> [AudioDeviceInfo]
 
@@ -59,6 +62,10 @@ protocol AudioRecordingServicing: Sendable {
 
     /// Aborts active capture and discards buffered audio without throwing.
     func cancelRecording() async
+}
+
+extension AudioRecordingServicing {
+    var lastCapturePathDescription: String { "" }
 }
 
 /// Monitors global Fn/Globe hold-to-talk, double-tap hands-free lock, Esc cancel, and fallback shortcuts.

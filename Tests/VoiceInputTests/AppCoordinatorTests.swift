@@ -312,7 +312,7 @@ final class AppCoordinatorTests: XCTestCase {
         coordinator.shutdownForTermination()
     }
 
-    func testRecordingSuspendsAndResumesAirbandKeeper() async throws {
+    func testRecordingSessionPreservesAirbandKeeperAndHighStereo() async throws {
         let hardware = ScriptedHeadsetHardware()
         let keeper = RecordingInputKeeper(hardware: hardware)
         var volume = StereoHFPTransitionConfig.default
@@ -357,38 +357,33 @@ final class AppCoordinatorTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertTrue(keeper.isHolding)
+        let eventsBeforeRecording = hardware.recordedEvents
 
-        let keeperStoppedFlag = OSAllocatedUnfairLock(initialState: false)
+        let keeperAliveFlag = OSAllocatedUnfairLock(initialState: false)
         deps.audio.onStartRecording = {
-            let stopped = !keeper.isHolding
-            keeperStoppedFlag.withLock { $0 = stopped }
+            let alive = keeper.isHolding
+            keeperAliveFlag.withLock { $0 = alive }
         }
 
         await coordinator.handleHotkeyEvent(.holdStarted)
         XCTAssertTrue(
-            keeperStoppedFlag.withLock { $0 },
-            "InputKeeper must be released before AVAudioEngine starts recording"
+            keeperAliveFlag.withLock { $0 },
+            "Standby InputKeeper must remain alive so recording can attach without CoreAudio teardown"
         )
-        XCTAssertFalse(keeper.isHolding)
+        XCTAssertTrue(keeper.isHolding)
         XCTAssertEqual(hardware.btfoWrites, [1])
 
         await coordinator.handleHotkeyEvent(.holdEnded)
-        let resumeDeadline = Date().addingTimeInterval(3)
-        while !keeper.isHolding && Date() < resumeDeadline {
-            try await Task.sleep(for: .milliseconds(10))
-        }
         XCTAssertTrue(keeper.isHolding)
         XCTAssertEqual(hardware.btfoWrites, [1])
+        XCTAssertEqual(hardware.recordedEvents, eventsBeforeRecording)
 
-        // Also verifies cancelRecording resumes InputKeeper.
+        // Also verifies cancelRecording leaves InputKeeper intact.
         await coordinator.handleHotkeyEvent(.handsFreeToggled)
-        XCTAssertFalse(keeper.isHolding)
-        await coordinator.handleHotkeyEvent(.cancelPressed)
-        let cancelResumeDeadline = Date().addingTimeInterval(3)
-        while !keeper.isHolding && Date() < cancelResumeDeadline {
-            try await Task.sleep(for: .milliseconds(10))
-        }
         XCTAssertTrue(keeper.isHolding)
+        await coordinator.handleHotkeyEvent(.cancelPressed)
+        XCTAssertTrue(keeper.isHolding)
+        XCTAssertEqual(hardware.recordedEvents, eventsBeforeRecording)
 
         coordinator.shutdownForTermination()
     }

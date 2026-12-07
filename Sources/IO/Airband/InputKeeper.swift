@@ -2,12 +2,33 @@
 
 import CoreAudio
 import Foundation
+import os
 
-/// Keeps an AirPods CoreAudio input device warm for <100ms mic startup by attaching a silent
-/// dummy IOProc with `kAudioDevicePropertyIOProcStreamUsage` zeroed out for every input and output stream.
-final class InputKeeper: @unchecked Sendable {
+/// Allows `AudioRecordingService` to attach directly to an already-warm `InputKeeper` IOProc
+/// so in-process recording starts immediately without tearing down or reopening Bluetooth SCO input.
+protocol LiveInputCaptureSharing: AnyObject, Sendable {
+    var currentHeldDeviceID: AudioDeviceID { get }
+    var isHolding: Bool { get }
+    func currentInputStreamFormat(for deviceID: AudioDeviceID) -> AudioStreamBasicDescription?
+    func attachCaptureTap(
+        deviceID: AudioDeviceID,
+        handler: @escaping @Sendable (UnsafePointer<AudioBufferList>) -> Void
+    ) -> UUID?
+    func detachCaptureTap(id: UUID)
+}
+
+/// Keeps an AirPods CoreAudio input device warm for <100ms mic startup by attaching a live standby
+/// IOProc with output streams disabled via `kAudioDevicePropertyIOProcStreamUsage` and input streams
+/// kept open so an in-process recorder can attach a tap without restarting CoreAudio IO.
+final class InputKeeper: LiveInputCaptureSharing, @unchecked Sendable {
+    private struct CaptureSink: Sendable {
+        let id: UUID
+        let handler: @Sendable (UnsafePointer<AudioBufferList>) -> Void
+    }
+
     private let lock = NSLock()
     private let opLock = NSLock()
+    private let captureSinkLock = OSAllocatedUnfairLock<CaptureSink?>(initialState: nil)
     private let listenerQueue = DispatchQueue(label: "com.shawn.voiceinput.airband.inputKeeper", qos: .utility)
 
     private var heldDeviceID: AudioDeviceID = 0
@@ -49,18 +70,17 @@ final class InputKeeper: @unchecked Sendable {
         guard inputDeviceID != 0 else { return false }
 
         var procID: AudioDeviceIOProcID?
-        let createStatus = AudioDeviceCreateIOProcIDWithBlock(&procID, inputDeviceID, nil) { _, _, _, _, _ in
-            // Intentional no-op: all streams are disabled via IOProcStreamUsage.
+        let createStatus = AudioDeviceCreateIOProcIDWithBlock(&procID, inputDeviceID, nil) { [weak self] _, inInputData, _, _, _ in
+            self?.dispatchInputData(inInputData)
         }
         guard createStatus == noErr, let validProcID = procID else {
             AirbandEventLog.shared.log("InputKeeper: AudioDeviceCreateIOProcIDWithBlock failed on device \(inputDeviceID) (\(createStatus))")
             return false
         }
 
-        // Disable all input and output streams on this IOProc so we hold the transport warm without pulling audio buffers.
-        guard disableAllStreams(deviceID: inputDeviceID, procID: validProcID, scope: kAudioDevicePropertyScopeInput),
-              disableAllStreams(deviceID: inputDeviceID, procID: validProcID, scope: kAudioDevicePropertyScopeOutput)
-        else {
+        // Disable all output streams on this IOProc; keep input streams enabled so an in-process
+        // capture tap can receive live PCM buffers immediately while idle calls remain a cheap no-op.
+        guard disableAllStreams(deviceID: inputDeviceID, procID: validProcID, scope: kAudioDevicePropertyScopeOutput) else {
             _ = AudioDeviceDestroyIOProcID(inputDeviceID, validProcID)
             return false
         }
@@ -96,8 +116,82 @@ final class InputKeeper: @unchecked Sendable {
         aliveListener = token
         lock.unlock()
 
-        AirbandEventLog.shared.log("InputKeeper: holding input device \(inputDeviceID) with zero-stream IOProc")
+        AirbandEventLog.shared.log("InputKeeper: holding input device \(inputDeviceID) with live standby IOProc")
         return true
+    }
+
+    func currentInputStreamFormat(for deviceID: AudioDeviceID) -> AudioStreamBasicDescription? {
+        guard deviceID != 0 else { return nil }
+
+        var asbd = AudioStreamBasicDescription()
+        var foundFormat = false
+
+        var streamsAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var streamsSize: UInt32 = 0
+        if AudioObjectGetPropertyDataSize(deviceID, &streamsAddr, 0, nil, &streamsSize) == noErr,
+           streamsSize >= UInt32(MemoryLayout<AudioStreamID>.size) {
+            let count = Int(streamsSize) / MemoryLayout<AudioStreamID>.size
+            var streamIDs = [AudioStreamID](repeating: 0, count: count)
+            if AudioObjectGetPropertyData(deviceID, &streamsAddr, 0, nil, &streamsSize, &streamIDs) == noErr,
+               let firstStream = streamIDs.first {
+                var virtualFormatAddr = AudioObjectPropertyAddress(
+                    mSelector: kAudioStreamPropertyVirtualFormat,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                var asbdSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+                if AudioObjectGetPropertyData(firstStream, &virtualFormatAddr, 0, nil, &asbdSize, &asbd) == noErr {
+                    foundFormat = true
+                }
+            }
+        }
+
+        if !foundFormat {
+            var streamFormatAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreamFormat,
+                mScope: kAudioDevicePropertyScopeInput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var asbdSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+            if AudioObjectGetPropertyData(deviceID, &streamFormatAddr, 0, nil, &asbdSize, &asbd) == noErr {
+                foundFormat = true
+            }
+        }
+
+        guard foundFormat else { return nil }
+
+        if asbd.mSampleRate <= 0 {
+            asbd.mSampleRate = CoreAudioBluetoothHardware.shared.nominalSampleRate(deviceID)
+        }
+
+        guard asbd.mSampleRate > 0, asbd.mChannelsPerFrame > 0, asbd.mBytesPerFrame > 0 else {
+            return nil
+        }
+        return asbd
+    }
+
+    func attachCaptureTap(
+        deviceID: AudioDeviceID,
+        handler: @escaping @Sendable (UnsafePointer<AudioBufferList>) -> Void
+    ) -> UUID? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard heldDeviceID == deviceID, ioProcID != nil else { return nil }
+        let id = UUID()
+        captureSinkLock.withLock { $0 = CaptureSink(id: id, handler: handler) }
+        return id
+    }
+
+    func detachCaptureTap(id: UUID) {
+        captureSinkLock.withLock { sink in
+            if sink?.id == id {
+                sink = nil
+            }
+        }
     }
 
     func stopHolding() {
@@ -106,7 +200,14 @@ final class InputKeeper: @unchecked Sendable {
         stopHoldingLocked()
     }
 
+    private func dispatchInputData(_ inInputData: UnsafePointer<AudioBufferList>) {
+        guard let sink = captureSinkLock.withLock({ $0 }) else { return }
+        sink.handler(inInputData)
+    }
+
     private func stopHoldingLocked() {
+        captureSinkLock.withLock { $0 = nil }
+
         lock.lock()
         let deviceID = heldDeviceID
         let procID = ioProcID

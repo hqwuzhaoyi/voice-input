@@ -962,7 +962,7 @@ final class HighStereoTransitionTests: XCTestCase {
         XCTAssertEqual(controller.menuBarBadgeText, "48k")
     }
 
-    func testSuspendAndResumeKeeperForRecordingPreservesHighStereo() async throws {
+    func testRecordingSessionKeepsKeeperAliveAndSuppressesNewStarts() async throws {
         var settings = AppSettings.default
         settings.airbandEnabled = false
         settings.airbandAutoEnableOnConnect = false
@@ -985,23 +985,38 @@ final class HighStereoTransitionTests: XCTestCase {
         try await waitUntilAsync("engaged with keeper holding") {
             controller.state == .activeHighStereo && controller.isKeeperHolding && self.keeper.isHolding
         }
+        let eventsBeforeRecording = hardware.recordedEvents
 
-        await controller.suspendKeeperForRecording()
-        XCTAssertFalse(keeper.isHolding)
-        XCTAssertFalse(controller.isKeeperHolding)
+        controller.beginRecordingSession()
+        XCTAssertTrue(keeper.isHolding, "Active standby keeper must remain open during recording")
+        XCTAssertTrue(controller.isKeeperHolding)
         XCTAssertEqual(controller.state, .activeHighStereo)
-        XCTAssertEqual(hardware.btfoWrites, [1], "suspending keeper for recording must not release btfo=1")
+        XCTAssertEqual(hardware.btfoWrites, [1])
 
-        // Listener storms while recording must not restart InputKeeper.
+        // Listener storms while recording must neither stop keeper nor trigger btfo cycling.
         hardware.fireListeners()
         controller.refreshDevices()
         try await Task.sleep(for: .milliseconds(200))
-        XCTAssertFalse(keeper.isHolding)
-        XCTAssertFalse(controller.isKeeperHolding)
+        XCTAssertTrue(keeper.isHolding)
+        XCTAssertEqual(hardware.btfoWrites, [1])
+        XCTAssertEqual(hardware.recordedEvents, eventsBeforeRecording, "Keeper must not stop or restart during recording")
+
+        controller.endRecordingSession()
+        XCTAssertTrue(keeper.isHolding)
         XCTAssertEqual(hardware.btfoWrites, [1])
 
-        controller.resumeKeeperAfterRecording()
-        try await waitUntilAsync("keeper resumed after recording") {
+        // If keeper was NOT holding yet (e.g., prewarm toggled on mid-recording), starting is deferred
+        // until endRecordingSession() so fallback AVAudioEngine capture sees no mid-session contention.
+        controller.prewarmMic = false
+        try await waitUntilAsync("keeper released after disabling prewarm") { !self.keeper.isHolding }
+
+        controller.beginRecordingSession()
+        controller.prewarmMic = true
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertFalse(keeper.isHolding, "Deferred keeper start must wait until recording finishes")
+
+        controller.endRecordingSession()
+        try await waitUntilAsync("deferred keeper starts once recording ends") {
             controller.isKeeperHolding && self.keeper.isHolding
         }
         XCTAssertEqual(hardware.btfoWrites, [1])

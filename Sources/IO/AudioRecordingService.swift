@@ -3,24 +3,41 @@ import AudioToolbox
 import AVFoundation
 import CoreAudio
 import Foundation
+import os
 
-/// Captures microphone audio via `AVAudioEngine`, emits ~30 Hz level frames and 24 kHz PCM16 chunks,
-/// and returns a 16 kHz mono 16-bit PCM WAV payload on stop.
+/// Captures microphone audio via a live shared `InputKeeper` IOProc (when available) or `AVAudioEngine`,
+/// emits ~30 Hz level frames and 24 kHz PCM16 chunks, and returns a 16 kHz mono 16-bit PCM WAV payload on stop.
 final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable {
     private static let maxPCM16kBytes = 24 * 1024 * 1024
     private static let chunkBytes24k = 4_800 // ~100 ms at 24 kHz mono Int16 (48,000 B/s)
     private static let levelEmitInterval: TimeInterval = 1.0 / 30.0
-    private static let minimumRecordingDuration: TimeInterval = 0.25
+    static let minimumRecordingDuration: TimeInterval = 0.25
 
     private let lock = NSLock()
+    private let sharedInputKeeper: (any LiveInputCaptureSharing)?
+    private let deviceIDResolver: @Sendable (String?) -> AudioDeviceID
+    private let micAuthorizationProvider: @Sendable () async -> Bool
     private var levelContinuations: [UUID: AsyncStream<AudioLevelFrame>.Continuation] = [:]
     private var chunkContinuations: [UUID: AsyncStream<AudioPCMChunk>.Continuation] = [:]
-    private var activeSession: CaptureSession?
+    private var activeSession: (any ActiveCaptureSession)?
+    private var capturePathDescription: String = ""
 
-    init() {}
+    init(
+        sharedInputKeeper: (any LiveInputCaptureSharing)? = nil,
+        deviceIDResolver: @escaping @Sendable (String?) -> AudioDeviceID = { AudioRecordingService.resolveTargetDeviceID(deviceUID: $0) },
+        micAuthorizationProvider: @escaping @Sendable () async -> Bool = { await AudioRecordingService.ensureMicrophonePermission() }
+    ) {
+        self.sharedInputKeeper = sharedInputKeeper
+        self.deviceIDResolver = deviceIDResolver
+        self.micAuthorizationProvider = micAuthorizationProvider
+    }
+
+    var lastCapturePathDescription: String {
+        lock.withLock { capturePathDescription }
+    }
 
     deinit {
-        let session: CaptureSession?
+        let session: (any ActiveCaptureSession)?
         let levelValues: [AsyncStream<AudioLevelFrame>.Continuation]
         let chunkValues: [AsyncStream<AudioPCMChunk>.Continuation]
         lock.lock()
@@ -72,12 +89,7 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
     }
 
     func startRecording(deviceUID: String?) async throws {
-        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            let granted = await SystemPermissions.requestMicrophoneAccess()
-            if !granted {
-                throw VoiceInputError.microphonePermissionDenied
-            }
-        } else if AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
+        guard await micAuthorizationProvider() else {
             throw VoiceInputError.microphonePermissionDenied
         }
 
@@ -85,23 +97,61 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
         let previousSession = takeActiveSession()
         previousSession?.stopAndReset(discardBuffers: true)
 
-        let session = try CaptureSession(
-            deviceUID: deviceUID,
-            onLevelFrame: { [weak self] frame in
-                self?.broadcastLevelFrame(frame)
-            },
-            onPCMChunk: { [weak self] chunk in
-                self?.broadcastPCMChunk(chunk)
+        let onLevelFrame: @Sendable (AudioLevelFrame) -> Void = { [weak self] frame in
+            self?.broadcastLevelFrame(frame)
+        }
+        let onPCMChunk: @Sendable (AudioPCMChunk) -> Void = { [weak self] chunk in
+            self?.broadcastPCMChunk(chunk)
+        }
+
+        let targetDeviceID = deviceIDResolver(deviceUID)
+
+        if let keeper = sharedInputKeeper,
+           targetDeviceID != 0,
+           keeper.isHolding,
+           keeper.currentHeldDeviceID == targetDeviceID,
+           let asbd = keeper.currentInputStreamFormat(for: targetDeviceID) {
+            do {
+                let sharedSession = try SharedCoreAudioCaptureSession(
+                    keeper: keeper,
+                    deviceID: targetDeviceID,
+                    asbd: asbd,
+                    onLevelFrame: onLevelFrame,
+                    onPCMChunk: onPCMChunk
+                )
+                setActiveSession(sharedSession)
+                do {
+                    try sharedSession.start()
+                    setCapturePathDescription(sharedSession.pathDescription)
+                    return
+                } catch {
+                    clearActiveSessionIfMatching(sharedSession)
+                    sharedSession.stopAndReset(discardBuffers: true)
+                    AirbandEventLog.shared.log(
+                        "SharedCoreAudioCapture start failed (\(error.localizedDescription)); falling back to AVAudioEngine"
+                    )
+                }
+            } catch {
+                AirbandEventLog.shared.log(
+                    "SharedCoreAudioCapture init failed (\(error.localizedDescription)); falling back to AVAudioEngine"
+                )
             }
+        }
+
+        let engineSession = try AVAudioEngineCaptureSession(
+            deviceUID: deviceUID,
+            onLevelFrame: onLevelFrame,
+            onPCMChunk: onPCMChunk
         )
 
-        setActiveSession(session)
+        setActiveSession(engineSession)
 
         do {
-            try session.start()
+            try engineSession.start()
+            setCapturePathDescription(engineSession.pathDescription)
         } catch {
-            clearActiveSessionIfMatching(session)
-            session.stopAndReset(discardBuffers: true)
+            clearActiveSessionIfMatching(engineSession)
+            engineSession.stopAndReset(discardBuffers: true)
             throw error
         }
     }
@@ -116,12 +166,16 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
             broadcastPCMChunk(remaining24k)
         }
 
-        guard captured.elapsedDuration >= Self.minimumRecordingDuration else {
-            throw VoiceInputError.recordingTooShort
+        let audioDuration = Double(captured.pcm16kData.count) / Double(16_000 * MemoryLayout<Int16>.size)
+        if captured.pcm16kData.isEmpty {
+            if captured.elapsedDuration < Self.minimumRecordingDuration {
+                throw VoiceInputError.recordingTooShort
+            }
+            throw VoiceInputError.emptyAudioData
         }
 
-        guard !captured.pcm16kData.isEmpty else {
-            throw VoiceInputError.emptyAudioData
+        guard audioDuration >= Self.minimumRecordingDuration else {
+            throw VoiceInputError.recordingTooShort
         }
 
         let wavData = WAVEncoder.encodePCM16(
@@ -129,7 +183,6 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
             sampleRate: 16_000,
             channels: 1
         )
-        let audioDuration = Double(captured.pcm16kData.count) / Double(16_000 * MemoryLayout<Int16>.size)
         return RecordingResult(
             wavData: wavData,
             duration: audioDuration,
@@ -143,7 +196,7 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
         session?.stopAndReset(discardBuffers: true)
     }
 
-    private func takeActiveSession() -> CaptureSession? {
+    private func takeActiveSession() -> (any ActiveCaptureSession)? {
         lock.withLock {
             let session = activeSession
             activeSession = nil
@@ -151,18 +204,39 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
         }
     }
 
-    private func setActiveSession(_ session: CaptureSession) {
+    private func setActiveSession(_ session: any ActiveCaptureSession) {
         lock.withLock {
             activeSession = session
         }
     }
 
-    private func clearActiveSessionIfMatching(_ session: CaptureSession) {
+    private func clearActiveSessionIfMatching(_ session: any ActiveCaptureSession) {
         lock.withLock {
-            if activeSession === session {
+            if let current = activeSession, current === session {
                 activeSession = nil
             }
         }
+    }
+
+    private func setCapturePathDescription(_ description: String) {
+        lock.withLock {
+            capturePathDescription = description
+        }
+    }
+
+    private static func resolveTargetDeviceID(deviceUID: String?) -> AudioDeviceID {
+        if let deviceUID, !deviceUID.isEmpty {
+            return audioDeviceID(forUID: deviceUID) ?? 0
+        }
+        return defaultInputDeviceID()
+    }
+
+    private static func ensureMicrophonePermission() async -> Bool {
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        if status == .notDetermined {
+            return await SystemPermissions.requestMicrophoneAccess()
+        }
+        return status == .authorized
     }
 
     // MARK: - Stream Broadcast Helpers
@@ -332,9 +406,57 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
     }
 }
 
-// MARK: - CaptureSession
+// MARK: - Capture Sessions & Shared Audio Processing
 
-private final class CaptureSession: @unchecked Sendable {
+private protocol ActiveCaptureSession: AnyObject, Sendable {
+    var pathDescription: String { get }
+    func start() throws
+    func stopAndFlush() -> AudioCaptureProcessor.StopResult
+    func stopAndReset(discardBuffers: Bool)
+}
+
+enum CoreAudioBufferCopy {
+    static func makePCMBuffer(
+        from inInputData: UnsafePointer<AudioBufferList>,
+        format: AVAudioFormat,
+        asbd: AudioStreamBasicDescription
+    ) -> AVAudioPCMBuffer? {
+        guard asbd.mBytesPerFrame > 0 else { return nil }
+
+        let srcBuffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
+        guard let firstBuffer = srcBuffers.first, firstBuffer.mDataByteSize > 0 else { return nil }
+
+        let frameCount = firstBuffer.mDataByteSize / asbd.mBytesPerFrame
+        guard frameCount > 0 else { return nil }
+
+        guard let pcmBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
+            return nil
+        }
+        // Setting frameLength first populates `mDataByteSize` in `mutableAudioBufferList`.
+        pcmBuffer.frameLength = frameCount
+
+        let dstBuffers = UnsafeMutableAudioBufferListPointer(pcmBuffer.mutableAudioBufferList)
+        guard !dstBuffers.isEmpty, srcBuffers.count >= dstBuffers.count else {
+            return nil
+        }
+
+        for index in 0..<dstBuffers.count {
+            guard let srcData = srcBuffers[index].mData,
+                  let dstData = dstBuffers[index].mData
+            else {
+                return nil
+            }
+            let copyBytes = min(Int(srcBuffers[index].mDataByteSize), Int(dstBuffers[index].mDataByteSize))
+            guard copyBytes > 0 else { return nil }
+            memcpy(dstData, srcData, copyBytes)
+            dstBuffers[index].mDataByteSize = UInt32(copyBytes)
+        }
+
+        return pcmBuffer
+    }
+}
+
+private final class AudioCaptureProcessor: @unchecked Sendable {
     struct StopResult {
         var pcm16kData: Data
         var remaining24kChunk: AudioPCMChunk?
@@ -349,9 +471,9 @@ private final class CaptureSession: @unchecked Sendable {
         }
     }
 
+    let inputFormat: AVAudioFormat
+
     private let stateLock = NSLock()
-    private let engine: AVAudioEngine
-    private let inputFormat: AVAudioFormat
     private let format24k: AVAudioFormat
     private let format16k: AVAudioFormat
     private let converter24k: AVAudioConverter
@@ -362,42 +484,16 @@ private final class CaptureSession: @unchecked Sendable {
     private let onPCMChunk: @Sendable (AudioPCMChunk) -> Void
 
     private var isStopped = false
-    private var tapInstalled = false
     private var startedUptime: TimeInterval = 0
     private var lastLevelEmittedUptime: TimeInterval = 0
     private var pending24kData = Data()
     private var pcm16kData = Data()
 
     init(
-        deviceUID: String?,
+        inputFormat: AVAudioFormat,
         onLevelFrame: @escaping @Sendable (AudioLevelFrame) -> Void,
         onPCMChunk: @escaping @Sendable (AudioPCMChunk) -> Void
     ) throws {
-        let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
-
-        if let deviceUID, !deviceUID.isEmpty {
-            guard let deviceID = AudioRecordingService.deviceIDLookup(uid: deviceUID) else {
-                throw VoiceInputError.audioEngineFailure("未找到指定的麦克风设备。")
-            }
-            guard let audioUnit = inputNode.audioUnit else {
-                throw VoiceInputError.audioEngineFailure("无法访问音频输入设备。")
-            }
-            var mutableDeviceID = deviceID
-            let status = AudioUnitSetProperty(
-                audioUnit,
-                kAudioOutputUnitProperty_CurrentDevice,
-                kAudioUnitScope_Global,
-                0,
-                &mutableDeviceID,
-                UInt32(MemoryLayout<AudioDeviceID>.size)
-            )
-            guard status == noErr else {
-                throw VoiceInputError.audioEngineFailure("切换麦克风设备失败（错误码 \(status)）。")
-            }
-        }
-
-        let inputFormat = inputNode.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
             throw VoiceInputError.audioEngineFailure("当前输入设备音频格式无效。")
         }
@@ -427,7 +523,6 @@ private final class CaptureSession: @unchecked Sendable {
         converter24k.sampleRateConverterQuality = AVAudioQuality.high.rawValue
         converter16k.sampleRateConverterQuality = AVAudioQuality.high.rawValue
 
-        self.engine = engine
         self.inputFormat = inputFormat
         self.format24k = format24k
         self.format16k = format16k
@@ -438,34 +533,33 @@ private final class CaptureSession: @unchecked Sendable {
         self.onPCMChunk = onPCMChunk
     }
 
-    func start() throws {
-        let tapFrameCount = AVAudioFrameCount(max(512, Int(inputFormat.sampleRate * 0.032)))
-        let inputNode = engine.inputNode
-
-        stateLock.lock()
-        startedUptime = ProcessInfo.processInfo.systemUptime
-        lastLevelEmittedUptime = 0
-        isStopped = false
-        tapInstalled = true
-        stateLock.unlock()
-
-        inputNode.installTap(onBus: 0, bufferSize: tapFrameCount, format: inputFormat) { [weak self] buffer, _ in
-            self?.processIncomingBuffer(buffer)
+    static func formatRateTag(_ sampleRate: Double) -> String {
+        let khz = sampleRate / 1000.0
+        if abs(khz.rounded() - khz) < 0.05 {
+            return "\(Int(khz.rounded()))kHz"
         }
+        return String(format: "%.1fkHz", khz)
+    }
 
-        engine.prepare()
-        do {
-            try engine.start()
-        } catch {
-            stopAndReset(discardBuffers: true)
-            throw VoiceInputError.audioEngineFailure(error.localizedDescription)
+    func prepareForStart() {
+        stateLock.withLock {
+            startedUptime = 0
+            lastLevelEmittedUptime = 0
+            isStopped = false
+        }
+    }
+
+    func markStarted() {
+        stateLock.withLock {
+            if !isStopped {
+                startedUptime = ProcessInfo.processInfo.systemUptime
+            }
         }
     }
 
     func stopAndFlush() -> StopResult {
-        removeTapAndResetEngine()
-
         stateLock.lock()
+        isStopped = true
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = startedUptime > 0 ? max(0, now - startedUptime) : 0
         let remaining24k = pending24kData.isEmpty ? nil : AudioPCMChunk(pcm16Data: pending24kData, sampleRate: 24_000)
@@ -481,34 +575,17 @@ private final class CaptureSession: @unchecked Sendable {
         )
     }
 
-    func stopAndReset(discardBuffers: Bool) {
-        removeTapAndResetEngine()
+    func markStopped(discardBuffers: Bool) {
+        stateLock.lock()
+        isStopped = true
         if discardBuffers {
-            stateLock.lock()
             pending24kData.removeAll(keepingCapacity: false)
             pcm16kData.removeAll(keepingCapacity: false)
-            stateLock.unlock()
         }
-    }
-
-    private func removeTapAndResetEngine() {
-        let shouldTeardown: Bool
-        stateLock.lock()
-        shouldTeardown = !isStopped
-        isStopped = true
-        let hadTap = tapInstalled
-        tapInstalled = false
         stateLock.unlock()
-
-        guard shouldTeardown else { return }
-        if hadTap {
-            engine.inputNode.removeTap(onBus: 0)
-        }
-        engine.stop()
-        engine.reset()
     }
 
-    private func processIncomingBuffer(_ buffer: AVAudioPCMBuffer) {
+    func processIncomingBuffer(_ buffer: AVAudioPCMBuffer) {
         guard buffer.frameLength > 0 else { return }
 
         var chunks24kToEmit: [AudioPCMChunk] = []
@@ -589,6 +666,202 @@ private final class CaptureSession: @unchecked Sendable {
         }
 
         return Data(bytes: mData, count: min(byteCount, Int(audioBuffer.mDataByteSize)))
+    }
+}
+
+private final class SendablePCMBufferBox: @unchecked Sendable {
+    let buffer: AVAudioPCMBuffer
+
+    init(_ buffer: AVAudioPCMBuffer) {
+        self.buffer = buffer
+    }
+}
+
+private final class SharedCoreAudioCaptureSession: ActiveCaptureSession, @unchecked Sendable {
+    let pathDescription: String
+
+    private let keeper: any LiveInputCaptureSharing
+    private let deviceID: AudioDeviceID
+    private let asbd: AudioStreamBasicDescription
+    private let processor: AudioCaptureProcessor
+    private let processingQueue = DispatchQueue(label: "com.shawn.voiceinput.audio.sharedCapture", qos: .userInteractive)
+    private let tapLock = OSAllocatedUnfairLock<UUID?>(initialState: nil)
+
+    init(
+        keeper: any LiveInputCaptureSharing,
+        deviceID: AudioDeviceID,
+        asbd: AudioStreamBasicDescription,
+        onLevelFrame: @escaping @Sendable (AudioLevelFrame) -> Void,
+        onPCMChunk: @escaping @Sendable (AudioPCMChunk) -> Void
+    ) throws {
+        var mutableASBD = asbd
+        guard let inputFormat = AVAudioFormat(streamDescription: &mutableASBD) else {
+            throw VoiceInputError.audioEngineFailure("无法构造共享音频输入格式。")
+        }
+
+        self.keeper = keeper
+        self.deviceID = deviceID
+        self.asbd = asbd
+        self.processor = try AudioCaptureProcessor(
+            inputFormat: inputFormat,
+            onLevelFrame: onLevelFrame,
+            onPCMChunk: onPCMChunk
+        )
+        self.pathDescription = "直通预热/\(AudioCaptureProcessor.formatRateTag(inputFormat.sampleRate))"
+    }
+
+    func start() throws {
+        processor.prepareForStart()
+
+        let streamASBD = asbd
+        let queue = processingQueue
+        let proc = processor
+
+        guard let tapID = keeper.attachCaptureTap(deviceID: deviceID, handler: { inputData in
+            guard let pcmBuffer = CoreAudioBufferCopy.makePCMBuffer(
+                from: inputData,
+                format: proc.inputFormat,
+                asbd: streamASBD
+            ) else {
+                return
+            }
+            let box = SendablePCMBufferBox(pcmBuffer)
+            queue.async {
+                proc.processIncomingBuffer(box.buffer)
+            }
+        }) else {
+            throw VoiceInputError.audioEngineFailure("预热音频链路已释放。")
+        }
+
+        tapLock.withLock { $0 = tapID }
+        processor.markStarted()
+    }
+
+    func stopAndFlush() -> AudioCaptureProcessor.StopResult {
+        detachTapIfNeeded()
+        processingQueue.sync {}
+        return processor.stopAndFlush()
+    }
+
+    func stopAndReset(discardBuffers: Bool) {
+        detachTapIfNeeded()
+        processingQueue.sync {}
+        processor.markStopped(discardBuffers: discardBuffers)
+    }
+
+    private func detachTapIfNeeded() {
+        let tapID = tapLock.withLock { id -> UUID? in
+            let current = id
+            id = nil
+            return current
+        }
+        if let tapID {
+            keeper.detachCaptureTap(id: tapID)
+        }
+    }
+}
+
+private final class AVAudioEngineCaptureSession: ActiveCaptureSession, @unchecked Sendable {
+    let pathDescription: String
+
+    private let stateLock = NSLock()
+    private let engine: AVAudioEngine
+    private let processor: AudioCaptureProcessor
+    private var tapInstalled = false
+    private var isEngineStopped = false
+
+    init(
+        deviceUID: String?,
+        onLevelFrame: @escaping @Sendable (AudioLevelFrame) -> Void,
+        onPCMChunk: @escaping @Sendable (AudioPCMChunk) -> Void
+    ) throws {
+        let engine = AVAudioEngine()
+        let inputNode = engine.inputNode
+
+        if let deviceUID, !deviceUID.isEmpty {
+            guard let deviceID = AudioRecordingService.deviceIDLookup(uid: deviceUID) else {
+                throw VoiceInputError.audioEngineFailure("未找到指定的麦克风设备。")
+            }
+            guard let audioUnit = inputNode.audioUnit else {
+                throw VoiceInputError.audioEngineFailure("无法访问音频输入设备。")
+            }
+            var mutableDeviceID = deviceID
+            let status = AudioUnitSetProperty(
+                audioUnit,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                &mutableDeviceID,
+                UInt32(MemoryLayout<AudioDeviceID>.size)
+            )
+            guard status == noErr else {
+                throw VoiceInputError.audioEngineFailure("切换麦克风设备失败（错误码 \(status)）。")
+            }
+        }
+
+        let inputFormat = inputNode.outputFormat(forBus: 0)
+        self.engine = engine
+        self.processor = try AudioCaptureProcessor(
+            inputFormat: inputFormat,
+            onLevelFrame: onLevelFrame,
+            onPCMChunk: onPCMChunk
+        )
+        self.pathDescription = "AVAudioEngine/\(AudioCaptureProcessor.formatRateTag(inputFormat.sampleRate))"
+    }
+
+    func start() throws {
+        let inputFormat = processor.inputFormat
+        let tapFrameCount = AVAudioFrameCount(max(512, Int(inputFormat.sampleRate * 0.032)))
+        let inputNode = engine.inputNode
+
+        processor.prepareForStart()
+        stateLock.withLock {
+            isEngineStopped = false
+            tapInstalled = true
+        }
+
+        let proc = processor
+        inputNode.installTap(onBus: 0, bufferSize: tapFrameCount, format: inputFormat) { buffer, _ in
+            proc.processIncomingBuffer(buffer)
+        }
+
+        engine.prepare()
+        do {
+            try engine.start()
+            // Stamp start time after engine.start() returns so HAL startup waits do not skew captured duration.
+            processor.markStarted()
+        } catch {
+            stopAndReset(discardBuffers: true)
+            throw VoiceInputError.audioEngineFailure(error.localizedDescription)
+        }
+    }
+
+    func stopAndFlush() -> AudioCaptureProcessor.StopResult {
+        removeTapAndResetEngine()
+        return processor.stopAndFlush()
+    }
+
+    func stopAndReset(discardBuffers: Bool) {
+        removeTapAndResetEngine()
+        processor.markStopped(discardBuffers: discardBuffers)
+    }
+
+    private func removeTapAndResetEngine() {
+        let shouldTeardown: Bool
+        let hadTap: Bool
+        stateLock.lock()
+        shouldTeardown = !isEngineStopped
+        isEngineStopped = true
+        hadTap = tapInstalled
+        tapInstalled = false
+        stateLock.unlock()
+
+        guard shouldTeardown else { return }
+        if hadTap {
+            engine.inputNode.removeTap(onBus: 0)
+        }
+        engine.stop()
+        engine.reset()
     }
 }
 

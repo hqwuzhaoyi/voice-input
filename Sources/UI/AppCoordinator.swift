@@ -264,7 +264,7 @@ final class AppCoordinator {
         await teardownRealtimeSession()
         cancelActiveRecordingTasks()
         await audioService.cancelRecording()
-        airband.resumeKeeperAfterRecording()
+        airband.endRecordingSession()
         resetLiveMeters()
         hudState = .idle
     }
@@ -319,12 +319,12 @@ final class AppCoordinator {
         resetLiveMeters()
 
         let startBeginUptime = ProcessInfo.processInfo.systemUptime
-        await airband.suspendKeeperForRecording()
+        airband.beginRecordingSession()
 
         do {
             try await audioService.startRecording(deviceUID: settings.selectedInputDeviceUID)
         } catch {
-            airband.resumeKeeperAfterRecording()
+            airband.endRecordingSession()
             logEvent("启动录音失败: \(error.localizedDescription)")
             if settings.playSoundEffects { onSoundError?() }
             hudState = .error(message: error.localizedDescription, canRetry: false)
@@ -334,7 +334,9 @@ final class AppCoordinator {
         let startElapsedMs = Int(((ProcessInfo.processInfo.systemUptime - startBeginUptime) * 1000).rounded())
         let startedAt = Date()
         hudState = .recording(locked: locked, startedAt: startedAt, liveTranscript: "")
-        logEvent("开始录音（mode=\(settings.transcriptionMode.rawValue), locked=\(locked), 启动=\(startElapsedMs)ms）")
+        let capturePath = audioService.lastCapturePathDescription
+        let pathSegment = capturePath.isEmpty ? "" : ", 路径=\(capturePath)"
+        logEvent("开始录音（mode=\(settings.transcriptionMode.rawValue), locked=\(locked)\(pathSegment), 启动=\(startElapsedMs)ms）")
         if settings.playSoundEffects { onSoundStart?() }
 
         startLevelStreamMonitor()
@@ -359,10 +361,10 @@ final class AppCoordinator {
         do {
             // Stop first so AudioRecordingService flushes any trailing 24 kHz chunk into pcmChunkStream.
             recording = try await audioService.stopRecording()
-            airband.resumeKeeperAfterRecording()
+            airband.endRecordingSession()
             logEvent("结束录音: \(String(format: "%.2fs", recording.duration)), \(recording.byteCount) B")
         } catch {
-            airband.resumeKeeperAfterRecording()
+            airband.endRecordingSession()
             logEvent("停止录音失败: \(error.localizedDescription)")
             pcmForwardTask?.cancel()
             pcmForwardTask = nil
