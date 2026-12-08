@@ -77,10 +77,22 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
 
+          SIGNING_IDENTITY_SHA1="$(
+            {
+              security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk '/Developer ID Application:/ {print $2; exit}'
+              security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk '/Apple Development:/ {print $2; exit}'
+              security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk '/^[[:space:]]*[0-9]+\)/ {print $2; exit}'
+            } | head -n 1
+          )"
+          if [[ -z "$SIGNING_IDENTITY_SHA1" ]]; then
+            echo "Error: no valid codesigning identity found in imported certificate" >&2
+            security find-identity -v -p codesigning "$KEYCHAIN_PATH" >&2 || true
+            exit 1
+          fi
+          echo "SIGNING_IDENTITY_SHA1=${SIGNING_IDENTITY_SHA1}" >> "$GITHUB_ENV"
+
       - name: Build signed Release app
         if: env.HAS_SIGNING_CERT == 'true'
-        env:
-          DEVELOPMENT_TEAM: ${{ secrets.MACOS_DEVELOPMENT_TEAM }}
         run: |
           xcodebuild \
             -project VoiceInput.xcodeproj \
@@ -88,8 +100,17 @@ jobs:
             -configuration Release \
             -destination 'platform=macOS' \
             -derivedDataPath build/dd \
-            DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
             build
+          codesign --force --deep \
+            --sign "$SIGNING_IDENTITY_SHA1" \
+            --options runtime \
+            --timestamp \
+            --entitlements Resources/VoiceInput.entitlements \
+            --keychain "$KEYCHAIN_PATH" \
+            build/dd/Build/Products/Release/VoiceInput.app
 
       - name: Build Release app (ad-hoc signed)
         if: env.HAS_SIGNING_CERT != 'true'
@@ -120,6 +141,20 @@ jobs:
         run: |
           APP_PATH="build/dd/Build/Products/Release/VoiceInput.app"
           codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          SIGN_INFO="$(codesign -dvv "$APP_PATH" 2>&1)"
+          DR_INFO="$(codesign -d -r- "$APP_PATH" 2>&1)"
+          echo "$SIGN_INFO"
+          echo "$DR_INFO"
+          if [[ "${HAS_SIGNING_CERT:-false}" == "true" ]]; then
+            if grep -q "TeamIdentifier=not set" <<<"$SIGN_INFO"; then
+              echo "Error: signed release unexpectedly fell back to ad-hoc TeamIdentifier" >&2
+              exit 1
+            fi
+            if grep -q "cdhash" <<<"$DR_INFO"; then
+              echo "Error: Designated Requirement still references cdhash (permissions would reset across updates)" >&2
+              exit 1
+            fi
+          fi
           test -s "${APP_PATH}/Contents/Resources/AppIcon.icns"
 
       - name: Package and verify DMG
