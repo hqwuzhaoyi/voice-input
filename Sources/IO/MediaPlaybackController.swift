@@ -47,13 +47,14 @@ actor MediaPlaybackController: MediaPlaybackControlling {
 
     private let activeOutputProcessesProvider: @Sendable () -> [ActiveAudioOutputProcess]
     private let sendPlayPauseCommand: @Sendable () -> Void
-    private let verificationDelayMilliseconds: UInt64
+    private let pauseConfirmationTimeoutMilliseconds: UInt64
+    private let pausePollIntervalMilliseconds: UInt64
+    private let pauseSettleDelayMilliseconds: UInt64
     private let selfPID: pid_t
 
     private var operationGeneration: UInt64 = 0
     private var didPauseMedia = false
     private var pausedTargets: Set<ActiveAudioOutputProcess> = []
-    private var verifyTask: Task<Void, Never>?
     private var resumeTask: Task<Void, Never>?
 
     init(
@@ -63,12 +64,16 @@ actor MediaPlaybackController: MediaPlaybackControlling {
         sendPlayPauseCommand: @escaping @Sendable () -> Void = {
             MediaPlaybackController.postSystemPlayPauseMediaKey()
         },
-        verificationDelayMilliseconds: UInt64 = 350,
+        pauseConfirmationTimeoutMilliseconds: UInt64 = 500,
+        pausePollIntervalMilliseconds: UInt64 = 20,
+        pauseSettleDelayMilliseconds: UInt64 = 80,
         selfPID: pid_t = ProcessInfo.processInfo.processIdentifier
     ) {
         self.activeOutputProcessesProvider = activeOutputProcessesProvider
         self.sendPlayPauseCommand = sendPlayPauseCommand
-        self.verificationDelayMilliseconds = verificationDelayMilliseconds
+        self.pauseConfirmationTimeoutMilliseconds = pauseConfirmationTimeoutMilliseconds
+        self.pausePollIntervalMilliseconds = pausePollIntervalMilliseconds
+        self.pauseSettleDelayMilliseconds = pauseSettleDelayMilliseconds
         self.selfPID = selfPID
     }
 
@@ -95,16 +100,43 @@ actor MediaPlaybackController: MediaPlaybackControlling {
         pausedTargets = Set(activeMedia)
         sendPlayPauseCommand()
 
-        verifyTask?.cancel()
-        if verificationDelayMilliseconds == 0 {
-            verifyTask = nil
-            verifyPauseTookEffect(expectedGeneration: gen)
-        } else {
-            let delayMs = verificationDelayMilliseconds
-            verifyTask = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(delayMs))
-                guard !Task.isCancelled else { return }
-                await self?.verifyPauseTookEffect(expectedGeneration: gen)
+        let deadline = ProcessInfo.processInfo.systemUptime
+            + Double(pauseConfirmationTimeoutMilliseconds) / 1000.0
+        var currentActive = queryFilteredActiveProcesses()
+
+        while !pausedTargets.isDisjoint(with: currentActive) {
+            guard operationGeneration == gen, didPauseMedia, !Task.isCancelled else {
+                return false
+            }
+            let remainingSeconds = deadline - ProcessInfo.processInfo.systemUptime
+            if remainingSeconds <= 0 {
+                break
+            }
+            let remainingMs = UInt64(max(1.0, (remainingSeconds * 1000.0).rounded(.up)))
+            let stepMs = min(max(1, pausePollIntervalMilliseconds), remainingMs)
+            try? await Task.sleep(for: .milliseconds(stepMs))
+            guard operationGeneration == gen, didPauseMedia, !Task.isCancelled else {
+                return false
+            }
+            currentActive = queryFilteredActiveProcesses()
+        }
+
+        // If every target process is still outputting audio, the active app ignored Play/Pause
+        // (for instance a web video call or non-media player). Clear ownership so we never fire a
+        // spurious Play/Pause key when dictation ends.
+        if !pausedTargets.isEmpty && pausedTargets.isSubset(of: currentActive) {
+            didPauseMedia = false
+            pausedTargets.removeAll()
+            return false
+        }
+
+        // Wait a short Bluetooth/hardware buffer-drain margin so playback fully goes silent
+        // before microphone capture / HFP switching begins.
+        if pauseSettleDelayMilliseconds > 0 {
+            let settleMs = pauseSettleDelayMilliseconds
+            try? await Task.sleep(for: .milliseconds(settleMs))
+            guard operationGeneration == gen, didPauseMedia, !Task.isCancelled else {
+                return false
             }
         }
 
@@ -112,8 +144,6 @@ actor MediaPlaybackController: MediaPlaybackControlling {
     }
 
     func resumeIfPaused(afterDelayMilliseconds delayMs: UInt64) async {
-        verifyTask?.cancel()
-        verifyTask = nil
         resumeTask?.cancel()
         resumeTask = nil
 
@@ -136,8 +166,6 @@ actor MediaPlaybackController: MediaPlaybackControlling {
 
     func cancelPendingResume() async {
         operationGeneration &+= 1
-        verifyTask?.cancel()
-        verifyTask = nil
         resumeTask?.cancel()
         resumeTask = nil
         didPauseMedia = false
@@ -146,23 +174,13 @@ actor MediaPlaybackController: MediaPlaybackControlling {
 
     // MARK: - Closed-Loop Verification
 
-    private func verifyPauseTookEffect(expectedGeneration: UInt64) {
-        guard operationGeneration == expectedGeneration, didPauseMedia else { return }
-        verifyTask = nil
-
-        let currentActive = Set(
+    private func queryFilteredActiveProcesses() -> Set<ActiveAudioOutputProcess> {
+        Set(
             Self.filterPausableMediaProcesses(
                 activeOutputProcessesProvider(),
                 selfPID: selfPID
             )
         )
-        // If every target process is still outputting audio, the active app ignored Play/Pause
-        // (for instance a web video call or non-media player). Clear ownership so we never fire a
-        // spurious Play/Pause key when dictation ends.
-        if !pausedTargets.isEmpty && pausedTargets.isSubset(of: currentActive) {
-            didPauseMedia = false
-            pausedTargets.removeAll()
-        }
     }
 
     private func performResumeIfStillPaused(expectedGeneration: UInt64) {

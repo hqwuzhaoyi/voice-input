@@ -324,17 +324,19 @@ final class AppCoordinator {
         cancelActiveRecordingTasks()
         resetLiveMeters()
 
-        let startBeginUptime = ProcessInfo.processInfo.systemUptime
         airband.beginRecordingSession()
         if settings.autoPauseMediaWhileRecording {
+            let pauseBeginUptime = ProcessInfo.processInfo.systemUptime
             let pausedMedia = await mediaController.pauseIfPlaying()
             if pausedMedia {
-                logEvent("已自动暂停媒体播放")
+                let pauseWaitMs = Int(((ProcessInfo.processInfo.systemUptime - pauseBeginUptime) * 1000).rounded())
+                logEvent("已自动暂停媒体播放（等待 \(pauseWaitMs)ms）")
             }
         } else {
             await mediaController.cancelPendingResume()
         }
 
+        let startBeginUptime = ProcessInfo.processInfo.systemUptime
         do {
             try await audioService.startRecording(deviceUID: settings.selectedInputDeviceUID)
         } catch {

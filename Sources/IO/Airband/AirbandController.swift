@@ -495,6 +495,7 @@ final class AirbandController {
     /// so `AudioRecordingService` can tap it with zero teardown/rebuild stall.
     func beginRecordingSession() {
         isRecordingActive = true
+        cancelAudioPauseRecheck()
         engine.setRecordingActive(true)
     }
 
@@ -505,6 +506,9 @@ final class AirbandController {
         guard isMonitoringActive else { return }
         if isEnabled && prewarmMic && activeBtfoDeviceID != 0 && !isKeeperHolding && !engageInFlight && !isPausedForSystemEvent {
             startKeeperForCurrentDevice()
+        }
+        if pendingAudioPauseDeviceID != 0 && isEnabled && !isPausedForSystemEvent {
+            refreshDevices()
         }
     }
 
@@ -649,7 +653,7 @@ final class AirbandController {
 
         // Output was playing; engage once DeviceIsRunningSomewhere reports it idle.
         if pendingAudioPauseDeviceID == outputID {
-            if headset.isOutputRunning {
+            if headset.isOutputRunning || isRecordingActive {
                 cancelAudioPauseRecheck()
             } else {
                 scheduleAudioPauseRecheck()
@@ -998,7 +1002,7 @@ final class AirbandController {
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard let self, !Task.isCancelled else { return }
             self.audioPauseRecheck = nil
-            guard self.isEnabled, !self.isPausedForSystemEvent,
+            guard self.isEnabled, !self.isPausedForSystemEvent, !self.isRecordingActive,
                   let headset = self.selectedHeadset,
                   headset.outputDeviceID == self.pendingAudioPauseDeviceID,
                   !headset.isOutputRunning

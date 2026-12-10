@@ -98,8 +98,9 @@ protocol PasteControlling: Sendable {
 
 /// Automatically pauses active media playback while dictation is recording and resumes it afterwards.
 protocol MediaPlaybackControlling: Sendable {
-    /// Checks whether non-excluded media is actively producing audio output and pauses it once.
-    /// Returns `true` when this call sent a pause command.
+    /// Checks whether non-excluded media is actively producing audio output, pauses it once,
+    /// and waits for its CoreAudio output to stop and settle before returning `true`.
+    /// Returns `false` if no media was playing or if the active target ignored the pause key.
     func pauseIfPlaying() async -> Bool
 
     /// Schedules resuming playback after `delayMs` if this controller paused it and playback is still idle.

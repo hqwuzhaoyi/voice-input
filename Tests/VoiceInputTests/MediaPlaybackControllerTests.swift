@@ -21,7 +21,9 @@ final class MediaPlaybackControllerTests: XCTestCase {
                     activeState.withLock { $0 = [] }
                 }
             },
-            verificationDelayMilliseconds: 20,
+            pauseConfirmationTimeoutMilliseconds: 100,
+            pausePollIntervalMilliseconds: 10,
+            pauseSettleDelayMilliseconds: 10,
             selfPID: 100
         )
 
@@ -29,7 +31,6 @@ final class MediaPlaybackControllerTests: XCTestCase {
         XCTAssertTrue(didPause)
         XCTAssertEqual(commandCount.withLock { $0 }, 1)
 
-        try await Task.sleep(for: .milliseconds(40))
         await controller.resumeIfPaused(afterDelayMilliseconds: 25)
         try await Task.sleep(for: .milliseconds(60))
 
@@ -41,7 +42,9 @@ final class MediaPlaybackControllerTests: XCTestCase {
         let controller = MediaPlaybackController(
             activeOutputProcessesProvider: { [] },
             sendPlayPauseCommand: { commandCount.withLock { $0 += 1 } },
-            verificationDelayMilliseconds: 10,
+            pauseConfirmationTimeoutMilliseconds: 50,
+            pausePollIntervalMilliseconds: 10,
+            pauseSettleDelayMilliseconds: 10,
             selfPID: 100
         )
 
@@ -71,7 +74,9 @@ final class MediaPlaybackControllerTests: XCTestCase {
         let controller = MediaPlaybackController(
             activeOutputProcessesProvider: { activeProcesses },
             sendPlayPauseCommand: { commandCount.withLock { $0 += 1 } },
-            verificationDelayMilliseconds: 10,
+            pauseConfirmationTimeoutMilliseconds: 50,
+            pausePollIntervalMilliseconds: 10,
+            pauseSettleDelayMilliseconds: 10,
             selfPID: 100
         )
 
@@ -92,16 +97,16 @@ final class MediaPlaybackControllerTests: XCTestCase {
                 // Intentionally leave target running to simulate an unresponsive web player
                 commandCount.withLock { $0 += 1 }
             },
-            verificationDelayMilliseconds: 20,
+            pauseConfirmationTimeoutMilliseconds: 40,
+            pausePollIntervalMilliseconds: 10,
+            pauseSettleDelayMilliseconds: 10,
             selfPID: 100
         )
 
         let didPause = await controller.pauseIfPlaying()
-        XCTAssertTrue(didPause)
+        XCTAssertFalse(didPause, "pauseIfPlaying must report false when every target ignores Play/Pause")
         XCTAssertEqual(commandCount.withLock { $0 }, 1)
 
-        // Wait past verification delay so controller detects target ignored pause
-        try await Task.sleep(for: .milliseconds(50))
         activeState.withLock { $0 = [] }
 
         await controller.resumeIfPaused(afterDelayMilliseconds: 10)
@@ -127,13 +132,14 @@ final class MediaPlaybackControllerTests: XCTestCase {
                     activeState.withLock { $0 = [] }
                 }
             },
-            verificationDelayMilliseconds: 20,
+            pauseConfirmationTimeoutMilliseconds: 100,
+            pausePollIntervalMilliseconds: 10,
+            pauseSettleDelayMilliseconds: 10,
             selfPID: 100
         )
 
         let didPause = await controller.pauseIfPlaying()
         XCTAssertTrue(didPause)
-        try await Task.sleep(for: .milliseconds(40))
 
         // User manually presses play on Spotify during dictation
         activeState.withLock { $0 = [ActiveAudioOutputProcess(pid: 701, bundleID: "com.spotify.client")] }
@@ -163,7 +169,9 @@ final class MediaPlaybackControllerTests: XCTestCase {
                     activeState.withLock { $0 = [ActiveAudioOutputProcess(pid: 801, bundleID: "com.apple.Music")] }
                 }
             },
-            verificationDelayMilliseconds: 20,
+            pauseConfirmationTimeoutMilliseconds: 100,
+            pausePollIntervalMilliseconds: 10,
+            pauseSettleDelayMilliseconds: 10,
             selfPID: 100
         )
 
@@ -183,5 +191,34 @@ final class MediaPlaybackControllerTests: XCTestCase {
         await controller.resumeIfPaused(afterDelayMilliseconds: 15)
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(commandCount.withLock { $0 }, 2)
+    }
+
+    func testPauseIfPlayingWaitsUntilAudioOutputStopsAndSettlesBeforeReturning() async throws {
+        let activeState = OSAllocatedUnfairLock(initialState: [
+            ActiveAudioOutputProcess(pid: 901, bundleID: "com.apple.podcasts")
+        ])
+
+        let controller = MediaPlaybackController(
+            activeOutputProcessesProvider: { activeState.withLock { $0 } },
+            sendPlayPauseCommand: {
+                Task {
+                    try? await Task.sleep(for: .milliseconds(50))
+                    activeState.withLock { $0 = [] }
+                }
+            },
+            pauseConfirmationTimeoutMilliseconds: 300,
+            pausePollIntervalMilliseconds: 10,
+            pauseSettleDelayMilliseconds: 30,
+            selfPID: 100
+        )
+
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        let didPause = await controller.pauseIfPlaying()
+        let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
+
+        XCTAssertTrue(didPause)
+        XCTAssertTrue(activeState.withLock { $0 }.isEmpty)
+        XCTAssertGreaterThanOrEqual(elapsed, 0.065)
+        XCTAssertLessThan(elapsed, 0.25)
     }
 }

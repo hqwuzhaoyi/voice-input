@@ -450,6 +450,28 @@ final class AppCoordinatorTests: XCTestCase {
         XCTAssertEqual(deps.media.pauseCalls, 2)
         XCTAssertEqual(deps.media.cancelCalls, 1)
     }
+
+    func testBeginRecordingWaitsForMediaPauseToCompleteBeforeStartingAudioCapture() async throws {
+        let deps = MockDependencies()
+        deps.settingsStore.stored.autoPauseMediaWhileRecording = true
+        deps.media.pauseReturnValue = true
+        deps.media.pauseDelayMilliseconds = 60
+
+        let audioStartTime = OSAllocatedUnfairLock<TimeInterval?>(initialState: nil)
+        deps.audio.onStartRecording = {
+            audioStartTime.withLock { $0 = ProcessInfo.processInfo.systemUptime }
+        }
+
+        let coordinator = deps.makeCoordinator()
+        await coordinator.start()
+
+        await coordinator.handleHotkeyEvent(.holdStarted)
+
+        let pauseDone = try XCTUnwrap(deps.media.pauseFinishedAt)
+        let captureStart = try XCTUnwrap(audioStartTime.withLock { $0 })
+        XCTAssertGreaterThanOrEqual(captureStart, pauseDone)
+        XCTAssertTrue(coordinator.diagnosticLogs.contains { $0.contains("已自动暂停媒体播放（等待") })
+    }
 }
 
 // MARK: - Swift 6 Protocol Mocks
@@ -847,6 +869,8 @@ private final class MockAppUpdateService: AppUpdateServicing, @unchecked Sendabl
 private final class MockMediaPlaybackController: MediaPlaybackControlling, @unchecked Sendable {
     private struct State: Sendable {
         var pauseReturnValue = false
+        var pauseDelayMilliseconds: UInt64 = 0
+        var pauseFinishedAt: TimeInterval?
         var pauseCalls = 0
         var resumeDelays: [UInt64] = []
         var cancelCalls = 0
@@ -857,6 +881,15 @@ private final class MockMediaPlaybackController: MediaPlaybackControlling, @unch
     var pauseReturnValue: Bool {
         get { lock.withLock { $0.pauseReturnValue } }
         set { lock.withLock { $0.pauseReturnValue = newValue } }
+    }
+
+    var pauseDelayMilliseconds: UInt64 {
+        get { lock.withLock { $0.pauseDelayMilliseconds } }
+        set { lock.withLock { $0.pauseDelayMilliseconds = newValue } }
+    }
+
+    var pauseFinishedAt: TimeInterval? {
+        lock.withLock { $0.pauseFinishedAt }
     }
 
     var pauseCalls: Int {
@@ -872,10 +905,15 @@ private final class MockMediaPlaybackController: MediaPlaybackControlling, @unch
     }
 
     func pauseIfPlaying() async -> Bool {
-        lock.withLock { state in
+        let (delayMs, returnValue) = lock.withLock { state -> (UInt64, Bool) in
             state.pauseCalls += 1
-            return state.pauseReturnValue
+            return (state.pauseDelayMilliseconds, state.pauseReturnValue)
         }
+        if delayMs > 0 {
+            try? await Task.sleep(for: .milliseconds(delayMs))
+        }
+        lock.withLock { $0.pauseFinishedAt = ProcessInfo.processInfo.systemUptime }
+        return returnValue
     }
 
     func resumeIfPaused(afterDelayMilliseconds delayMs: UInt64) async {
