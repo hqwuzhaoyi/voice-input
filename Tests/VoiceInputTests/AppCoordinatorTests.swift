@@ -413,6 +413,43 @@ final class AppCoordinatorTests: XCTestCase {
         XCTAssertEqual(deps.paste.deliveredTexts, ["尾采测试通过。"])
         XCTAssertTrue(coordinator.diagnosticLogs.contains { $0.contains("尾采=80ms") })
     }
+
+    func testAutoPauseMediaDuringDictationRespectsSettingAndCancels() async {
+        let deps = MockDependencies()
+        deps.settingsStore.stored.autoPauseMediaWhileRecording = true
+        deps.settingsStore.stored.playSoundEffects = true
+        deps.media.pauseReturnValue = true
+        deps.gateway.nextResult = .success(
+            STTResult(text: "媒体自动暂停恢复", provider: "openai", latencyMs: 50)
+        )
+        deps.paste.nextOutcome = .pasted
+
+        let coordinator = deps.makeCoordinator()
+        await coordinator.start()
+
+        await coordinator.handleHotkeyEvent(.holdStarted)
+        XCTAssertEqual(deps.media.pauseCalls, 1)
+
+        await coordinator.handleHotkeyEvent(.holdEnded)
+        XCTAssertEqual(deps.media.resumeDelays, [200])
+
+        // Also test cancel flow resumes with short delay
+        deps.settingsStore.stored.playSoundEffects = false
+        let coordinator2 = deps.makeCoordinator()
+        await coordinator2.start()
+        await coordinator2.handleHotkeyEvent(.handsFreeToggled)
+        await coordinator2.handleHotkeyEvent(.cancelPressed)
+        XCTAssertEqual(deps.media.pauseCalls, 2)
+        XCTAssertEqual(deps.media.resumeDelays, [200, 50])
+
+        // Disabled toggle must skip pauseIfPlaying and call cancelPendingResume
+        deps.settingsStore.stored.autoPauseMediaWhileRecording = false
+        let coordinator3 = deps.makeCoordinator()
+        await coordinator3.start()
+        await coordinator3.handleHotkeyEvent(.holdStarted)
+        XCTAssertEqual(deps.media.pauseCalls, 2)
+        XCTAssertEqual(deps.media.cancelCalls, 1)
+    }
 }
 
 // MARK: - Swift 6 Protocol Mocks
@@ -429,6 +466,7 @@ private final class MockDependencies {
     let settingsStore = InMemorySettingsStore()
     let historyStore = InMemoryHistoryStore()
     let updater = MockAppUpdateService()
+    let media = MockMediaPlaybackController()
     var terminateCalls = 0
 
     func makeCoordinator(airband: AirbandController = .makeInactive()) -> AppCoordinator {
@@ -443,6 +481,7 @@ private final class MockDependencies {
             settingsStore: settingsStore,
             historyStore: historyStore,
             airband: airband,
+            mediaController: media,
             updateService: updater,
             onTerminateForUpdate: { [weak self] in
                 self?.terminateCalls += 1
@@ -802,5 +841,48 @@ private final class MockAppUpdateService: AppUpdateServicing, @unchecked Sendabl
         onProgress(0.5)
         try await Task.sleep(for: .milliseconds(10))
         onStage("正在替换应用并重启…")
+    }
+}
+
+private final class MockMediaPlaybackController: MediaPlaybackControlling, @unchecked Sendable {
+    private struct State: Sendable {
+        var pauseReturnValue = false
+        var pauseCalls = 0
+        var resumeDelays: [UInt64] = []
+        var cancelCalls = 0
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    var pauseReturnValue: Bool {
+        get { lock.withLock { $0.pauseReturnValue } }
+        set { lock.withLock { $0.pauseReturnValue = newValue } }
+    }
+
+    var pauseCalls: Int {
+        lock.withLock { $0.pauseCalls }
+    }
+
+    var resumeDelays: [UInt64] {
+        lock.withLock { $0.resumeDelays }
+    }
+
+    var cancelCalls: Int {
+        lock.withLock { $0.cancelCalls }
+    }
+
+    func pauseIfPlaying() async -> Bool {
+        lock.withLock { state in
+            state.pauseCalls += 1
+            return state.pauseReturnValue
+        }
+    }
+
+    func resumeIfPaused(afterDelayMilliseconds delayMs: UInt64) async {
+        lock.withLock { $0.resumeDelays.append(delayMs) }
+    }
+
+    func cancelPendingResume() async {
+        lock.withLock { $0.cancelCalls += 1 }
     }
 }

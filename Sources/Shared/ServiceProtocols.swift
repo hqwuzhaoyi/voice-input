@@ -96,6 +96,26 @@ protocol PasteControlling: Sendable {
     func deliver(text: String, restoreClipboard: Bool) async -> DeliveryOutcome
 }
 
+/// Automatically pauses active media playback while dictation is recording and resumes it afterwards.
+protocol MediaPlaybackControlling: Sendable {
+    /// Checks whether non-excluded media is actively producing audio output and pauses it once.
+    /// Returns `true` when this call sent a pause command.
+    func pauseIfPlaying() async -> Bool
+
+    /// Schedules resuming playback after `delayMs` if this controller paused it and playback is still idle.
+    func resumeIfPaused(afterDelayMilliseconds delayMs: UInt64) async
+
+    /// Cancels any pending auto-resume and clears tracked pause state without sending commands.
+    func cancelPendingResume() async
+}
+
+/// Default no-op implementation used on platforms or test harnesses without system media control.
+struct NoopMediaPlaybackController: MediaPlaybackControlling {
+    func pauseIfPlaying() async -> Bool { false }
+    func resumeIfPaused(afterDelayMilliseconds _: UInt64) async {}
+    func cancelPendingResume() async {}
+}
+
 // MARK: - Network Service Protocols (`Sources/Network/`, owned by gateway-client)
 
 /// Client for `voice-gateway` health probing (`GET /healthz`) and STT (`POST /v1/audio/transcriptions`).

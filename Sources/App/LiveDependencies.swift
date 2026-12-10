@@ -21,6 +21,7 @@ extension AppCoordinator {
             settingsStore: settingsStore,
             historyStore: HistoryStore(),
             airband: AirbandController(inputKeeper: inputKeeper, initialSettings: initialSettings),
+            mediaController: MediaPlaybackController(),
             updateService: GitHubUpdateService(),
             onTerminateForUpdate: { NSApplication.shared.terminate(nil) },
             onSoundStart: { soundPlayer.playStart() },

@@ -68,6 +68,7 @@ final class AppCoordinator {
     private let updateService: (any AppUpdateServicing)?
     private let onTerminateForUpdate: (@MainActor () -> Void)?
     let airband: AirbandController
+    private let mediaController: any MediaPlaybackControlling
 
     private let onSoundStart: (@Sendable () -> Void)?
     private let onSoundStop: (@Sendable () -> Void)?
@@ -113,6 +114,7 @@ final class AppCoordinator {
         settingsStore: any SettingsStoring,
         historyStore: any HistoryStoring,
         airband: AirbandController = .makeInactive(),
+        mediaController: any MediaPlaybackControlling = NoopMediaPlaybackController(),
         updateService: (any AppUpdateServicing)? = nil,
         onTerminateForUpdate: (@MainActor () -> Void)? = nil,
         onSoundStart: (@Sendable () -> Void)? = nil,
@@ -134,6 +136,7 @@ final class AppCoordinator {
         self.settingsStore = settingsStore
         self.historyStore = historyStore
         self.airband = airband
+        self.mediaController = mediaController
         self.updateService = updateService
         self.onTerminateForUpdate = onTerminateForUpdate
         self.currentAppVersion = updateService?.currentVersionString
@@ -202,6 +205,8 @@ final class AppCoordinator {
         cancelActiveRecordingTasks()
         autoDismissTask?.cancel()
         autoDismissTask = nil
+        let controller = mediaController
+        Task { await controller.cancelPendingResume() }
     }
 
     func shutdownForTermination() {
@@ -265,6 +270,7 @@ final class AppCoordinator {
         cancelActiveRecordingTasks()
         await audioService.cancelRecording()
         airband.endRecordingSession()
+        await mediaController.resumeIfPaused(afterDelayMilliseconds: 50)
         resetLiveMeters()
         hudState = .idle
     }
@@ -320,11 +326,20 @@ final class AppCoordinator {
 
         let startBeginUptime = ProcessInfo.processInfo.systemUptime
         airband.beginRecordingSession()
+        if settings.autoPauseMediaWhileRecording {
+            let pausedMedia = await mediaController.pauseIfPlaying()
+            if pausedMedia {
+                logEvent("已自动暂停媒体播放")
+            }
+        } else {
+            await mediaController.cancelPendingResume()
+        }
 
         do {
             try await audioService.startRecording(deviceUID: settings.selectedInputDeviceUID)
         } catch {
             airband.endRecordingSession()
+            await mediaController.resumeIfPaused(afterDelayMilliseconds: 50)
             logEvent("启动录音失败: \(error.localizedDescription)")
             if settings.playSoundEffects { onSoundError?() }
             hudState = .error(message: error.localizedDescription, canRetry: false)
@@ -367,20 +382,24 @@ final class AppCoordinator {
                 await teardownRealtimeSession()
                 await audioService.cancelRecording()
                 airband.endRecordingSession()
+                await mediaController.resumeIfPaused(afterDelayMilliseconds: 50)
                 resetLiveMeters()
                 return
             }
         }
 
+        let resumeDelay: UInt64 = settings.playSoundEffects ? 200 : 50
         let recording: RecordingResult
         do {
             // Stop first so AudioRecordingService flushes any trailing 24 kHz chunk into pcmChunkStream.
             recording = try await audioService.stopRecording()
             airband.endRecordingSession()
+            await mediaController.resumeIfPaused(afterDelayMilliseconds: resumeDelay)
             let tailSegment = tailDelayMs > 0 ? ", 尾采=\(tailDelayMs)ms" : ""
             logEvent("结束录音: \(String(format: "%.2fs", recording.duration)), \(recording.byteCount) B\(tailSegment)")
         } catch {
             airband.endRecordingSession()
+            await mediaController.resumeIfPaused(afterDelayMilliseconds: resumeDelay)
             logEvent("停止录音失败: \(error.localizedDescription)")
             pcmForwardTask?.cancel()
             pcmForwardTask = nil

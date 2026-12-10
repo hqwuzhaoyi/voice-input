@@ -169,6 +169,7 @@ struct AppSettings: Codable, Equatable, Sendable {
 
     // Audio & Paste
     var selectedInputDeviceUID: String?
+    var autoPauseMediaWhileRecording: Bool
     var restoreClipboardAfterPaste: Bool
     var playSoundEffects: Bool
     var hudPosition: HUDPosition
@@ -209,6 +210,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         fallbackShortcut: FallbackShortcut = .none,
         fallbackMode: FallbackTriggerMode = .holdToTalk,
         selectedInputDeviceUID: String? = nil,
+        autoPauseMediaWhileRecording: Bool = true,
         restoreClipboardAfterPaste: Bool = true,
         playSoundEffects: Bool = true,
         hudPosition: HUDPosition = .bottomCenter,
@@ -242,6 +244,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.fallbackShortcut = fallbackShortcut
         self.fallbackMode = fallbackMode
         self.selectedInputDeviceUID = selectedInputDeviceUID
+        self.autoPauseMediaWhileRecording = autoPauseMediaWhileRecording
         self.restoreClipboardAfterPaste = restoreClipboardAfterPaste
         self.playSoundEffects = playSoundEffects
         self.hudPosition = hudPosition
@@ -282,6 +285,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.fallbackMode = try container.decodeIfPresent(FallbackTriggerMode.self, forKey: .fallbackMode) ?? defaults.fallbackMode
 
         self.selectedInputDeviceUID = try container.decodeIfPresent(String.self, forKey: .selectedInputDeviceUID)
+        self.autoPauseMediaWhileRecording = try container.decodeIfPresent(Bool.self, forKey: .autoPauseMediaWhileRecording) ?? defaults.autoPauseMediaWhileRecording
         self.restoreClipboardAfterPaste = try container.decodeIfPresent(Bool.self, forKey: .restoreClipboardAfterPaste) ?? defaults.restoreClipboardAfterPaste
         self.playSoundEffects = try container.decodeIfPresent(Bool.self, forKey: .playSoundEffects) ?? defaults.playSoundEffects
         self.hudPosition = try container.decodeIfPresent(HUDPosition.self, forKey: .hudPosition) ?? defaults.hudPosition

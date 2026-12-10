@@ -335,6 +335,15 @@ private struct GeneralSettingsTab: View {
 
                     InsetDivider()
 
+                    SettingsRow(title: "录音时自动暂停媒体") {
+                        Toggle("", isOn: $coordinator.settings.autoPauseMediaWhileRecording)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+
+                    InsetDivider()
+
                     SettingsRow(title: "登录时启动") {
                         Toggle("", isOn: $coordinator.settings.launchAtLogin)
                             .labelsHidden()
