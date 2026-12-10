@@ -17,9 +17,9 @@ protocol LiveInputCaptureSharing: AnyObject, Sendable {
     func detachCaptureTap(id: UUID)
 }
 
-/// Keeps an AirPods CoreAudio input device warm for <100ms mic startup by attaching a live standby
-/// IOProc with output streams disabled via `kAudioDevicePropertyIOProcStreamUsage` and input streams
-/// kept open so an in-process recorder can attach a tap without restarting CoreAudio IO.
+/// Keeps an AirPods CoreAudio input device warm for <100ms mic startup by attaching a zero-stream
+/// IOProc (both input and output disabled via `kAudioDevicePropertyIOProcStreamUsage`), enabling input
+/// streams only while an in-process recording tap is attached so macOS never treats idle standby as live mic capture.
 final class InputKeeper: LiveInputCaptureSharing, @unchecked Sendable {
     private struct CaptureSink: Sendable {
         let id: UUID
@@ -78,9 +78,11 @@ final class InputKeeper: LiveInputCaptureSharing, @unchecked Sendable {
             return false
         }
 
-        // Disable all output streams on this IOProc; keep input streams enabled so an in-process
-        // capture tap can receive live PCM buffers immediately while idle calls remain a cheap no-op.
-        guard disableAllStreams(deviceID: inputDeviceID, procID: validProcID, scope: kAudioDevicePropertyScopeOutput) else {
+        // Keep both input and output streams disabled while idle so macOS reports process input
+        // idle and routes headset mic controls normally; attachCaptureTap enables input live on demand.
+        guard setAllStreamsEnabled(deviceID: inputDeviceID, procID: validProcID, scope: kAudioDevicePropertyScopeInput, enabled: false),
+              setAllStreamsEnabled(deviceID: inputDeviceID, procID: validProcID, scope: kAudioDevicePropertyScopeOutput, enabled: false)
+        else {
             _ = AudioDeviceDestroyIOProcID(inputDeviceID, validProcID)
             return false
         }
@@ -116,7 +118,7 @@ final class InputKeeper: LiveInputCaptureSharing, @unchecked Sendable {
         aliveListener = token
         lock.unlock()
 
-        AirbandEventLog.shared.log("InputKeeper: holding input device \(inputDeviceID) with live standby IOProc")
+        AirbandEventLog.shared.log("InputKeeper: holding input device \(inputDeviceID) with zero-stream IOProc")
         return true
     }
 
@@ -178,19 +180,57 @@ final class InputKeeper: LiveInputCaptureSharing, @unchecked Sendable {
         deviceID: AudioDeviceID,
         handler: @escaping @Sendable (UnsafePointer<AudioBufferList>) -> Void
     ) -> UUID? {
+        opLock.lock()
+        defer { opLock.unlock() }
+
         lock.lock()
-        defer { lock.unlock() }
-        guard heldDeviceID == deviceID, ioProcID != nil else { return nil }
+        let heldID = heldDeviceID
+        let procID = ioProcID
+        lock.unlock()
+
+        guard heldID == deviceID, let validProcID = procID else { return nil }
+
         let id = UUID()
         captureSinkLock.withLock { $0 = CaptureSink(id: id, handler: handler) }
+
+        guard setAllStreamsEnabled(
+            deviceID: deviceID,
+            procID: validProcID,
+            scope: kAudioDevicePropertyScopeInput,
+            enabled: true
+        ) else {
+            captureSinkLock.withLock { sink in
+                if sink?.id == id { sink = nil }
+            }
+            return nil
+        }
+
         return id
     }
 
     func detachCaptureTap(id: UUID) {
-        captureSinkLock.withLock { sink in
-            if sink?.id == id {
-                sink = nil
-            }
+        opLock.lock()
+        defer { opLock.unlock() }
+
+        let wasActive = captureSinkLock.withLock { sink -> Bool in
+            guard sink?.id == id else { return false }
+            sink = nil
+            return true
+        }
+        guard wasActive else { return }
+
+        lock.lock()
+        let deviceID = heldDeviceID
+        let procID = ioProcID
+        lock.unlock()
+
+        if let validProcID = procID, deviceID != 0 {
+            _ = setAllStreamsEnabled(
+                deviceID: deviceID,
+                procID: validProcID,
+                scope: kAudioDevicePropertyScopeInput,
+                enabled: false
+            )
         }
     }
 
@@ -230,10 +270,11 @@ final class InputKeeper: LiveInputCaptureSharing, @unchecked Sendable {
         stopHolding()
     }
 
-    private func disableAllStreams(
+    private func setAllStreamsEnabled(
         deviceID: AudioDeviceID,
         procID: AudioDeviceIOProcID,
-        scope: AudioObjectPropertyScope
+        scope: AudioObjectPropertyScope,
+        enabled: Bool
     ) -> Bool {
         var streamsAddr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreams,
@@ -261,10 +302,18 @@ final class InputKeeper: LiveInputCaptureSharing, @unchecked Sendable {
         )
         defer { raw.deallocate() }
 
-        // Zero-fill entire buffer (so every mStreamIsOn[i] = 0)
         raw.initializeMemory(as: UInt8.self, repeating: 0, count: totalSize)
         raw.storeBytes(of: procID, toByteOffset: 0, as: AudioDeviceIOProcID.self)
         raw.storeBytes(of: UInt32(streamCount), toByteOffset: MemoryLayout<UnsafeMutableRawPointer>.size, as: UInt32.self)
+        if enabled {
+            for index in 0..<streamCount {
+                raw.storeBytes(
+                    of: UInt32(1),
+                    toByteOffset: headerSize + index * MemoryLayout<UInt32>.size,
+                    as: UInt32.self
+                )
+            }
+        }
 
         var usageAddr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyIOProcStreamUsage,
@@ -274,7 +323,7 @@ final class InputKeeper: LiveInputCaptureSharing, @unchecked Sendable {
         let status = AudioObjectSetPropertyData(deviceID, &usageAddr, 0, nil, UInt32(totalSize), raw)
         if status != noErr {
             AirbandEventLog.shared.log(
-                "InputKeeper: AudioObjectSetPropertyData(kAudioDevicePropertyIOProcStreamUsage, scope=\(scope)) failed on device \(deviceID) (\(status))"
+                "InputKeeper: AudioObjectSetPropertyData(kAudioDevicePropertyIOProcStreamUsage, scope=\(scope), enabled=\(enabled)) failed on device \(deviceID) (\(status))"
             )
             return false
         }

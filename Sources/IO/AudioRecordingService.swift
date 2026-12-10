@@ -49,6 +49,7 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
         chunkContinuations.removeAll()
         lock.unlock()
 
+        deactivateSystemInputMuteHandling()
         session?.stopAndReset(discardBuffers: true)
         for continuation in levelValues {
             continuation.finish()
@@ -122,6 +123,7 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
                 setActiveSession(sharedSession)
                 do {
                     try sharedSession.start()
+                    activateSystemInputMuteHandling()
                     setCapturePathDescription(sharedSession.pathDescription)
                     return
                 } catch {
@@ -148,15 +150,18 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
 
         do {
             try engineSession.start()
+            activateSystemInputMuteHandling()
             setCapturePathDescription(engineSession.pathDescription)
         } catch {
             clearActiveSessionIfMatching(engineSession)
             engineSession.stopAndReset(discardBuffers: true)
+            deactivateSystemInputMuteHandling()
             throw error
         }
     }
 
     func stopRecording() async throws -> RecordingResult {
+        defer { deactivateSystemInputMuteHandling() }
         guard let session = takeActiveSession() else {
             throw VoiceInputError.emptyAudioData
         }
@@ -192,8 +197,26 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
     }
 
     func cancelRecording() async {
+        deactivateSystemInputMuteHandling()
         let session = takeActiveSession()
         session?.stopAndReset(discardBuffers: true)
+    }
+
+    private func activateSystemInputMuteHandling() {
+        if #available(macOS 14.0, *) {
+            if AVAudioApplication.shared.isInputMuted {
+                try? AVAudioApplication.shared.setInputMuted(false)
+            }
+            try? AVAudioApplication.shared.setInputMuteStateChangeHandler { _ in
+                true
+            }
+        }
+    }
+
+    private func deactivateSystemInputMuteHandling() {
+        if #available(macOS 14.0, *) {
+            try? AVAudioApplication.shared.setInputMuteStateChangeHandler(nil)
+        }
     }
 
     private func takeActiveSession() -> (any ActiveCaptureSession)? {
