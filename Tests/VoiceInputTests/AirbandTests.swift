@@ -159,6 +159,7 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
     private var discoveryCount = 0
     private var allowed: Bool? = true
     private var shen = true
+    private var exposeInputDevice = true
 
     var name = "Test AirPods Pro"
     var modelUID: String?
@@ -202,6 +203,10 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
         lock.withLock { inputRunning = running }
     }
 
+    func setInputDeviceAvailable(_ available: Bool) {
+        lock.withLock { exposeInputDevice = available }
+    }
+
     func stopInputSoon() {
         linkQueue.asyncAfter(deadline: .now() + inputStopDelay) { [self] in
             setInputRunning(false)
@@ -220,9 +225,15 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
         }
     }
 
-    func allDevices() -> [AudioDeviceID] { touch("allDevices"); return [Self.outputID, Self.inputID] }
+    func allDevices() -> [AudioDeviceID] {
+        touch("allDevices")
+        return lock.withLock { exposeInputDevice ? [Self.outputID, Self.inputID] : [Self.outputID] }
+    }
     func defaultOutputDeviceID() -> AudioDeviceID { touch("defaultOutputDeviceID"); return Self.outputID }
-    func defaultInputDeviceID() -> AudioDeviceID { touch("defaultInputDeviceID"); return Self.inputID }
+    func defaultInputDeviceID() -> AudioDeviceID {
+        touch("defaultInputDeviceID")
+        return lock.withLock { exposeInputDevice ? Self.inputID : 0 }
+    }
     func isAlive(_ deviceID: AudioDeviceID) -> Bool { touch("isAlive"); return true }
 
     func isRunningSomewhere(_ deviceID: AudioDeviceID) -> Bool {
@@ -238,8 +249,17 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
         return deviceID == Self.outputID ? "TEST:output" : "TEST:input"
     }
     func nominalSampleRate(_ deviceID: AudioDeviceID) -> Double { touch("nominalSampleRate"); return currentSampleRate }
-    func streamCount(_ deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) -> Int { touch("streamCount"); return 1 }
-    func relatedDevices(_ deviceID: AudioDeviceID) -> [AudioDeviceID] { touch("relatedDevices"); return [Self.inputID] }
+    func streamCount(_ deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) -> Int {
+        touch("streamCount")
+        if scope == kAudioDevicePropertyScopeInput {
+            return lock.withLock { exposeInputDevice ? 1 : 0 }
+        }
+        return 1
+    }
+    func relatedDevices(_ deviceID: AudioDeviceID) -> [AudioDeviceID] {
+        touch("relatedDevices")
+        return lock.withLock { exposeInputDevice ? [Self.inputID] : [] }
+    }
     func stereoHFPSupported(_ deviceID: AudioDeviceID) -> Bool { touch("stereoHFPSupported"); return true }
     func stereoHFPAllowed(_ deviceID: AudioDeviceID) -> Bool? { touch("stereoHFPAllowed"); return lock.withLock { allowed } }
     func stereoHFPEnabled(_ deviceID: AudioDeviceID) -> Bool { touch("stereoHFPEnabled"); return lock.withLock { shen } }
@@ -320,7 +340,7 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
             discoveryCount += 1
             return [BluetoothHeadsetDevice(
                 outputDeviceID: Self.outputID,
-                inputDeviceID: Self.inputID,
+                inputDeviceID: exposeInputDevice ? Self.inputID : nil,
                 name: name,
                 outputUID: "TEST:output",
                 modelUID: modelUID,
@@ -1017,6 +1037,46 @@ final class HighStereoTransitionTests: XCTestCase {
 
         controller.endRecordingSession()
         try await waitUntilAsync("deferred keeper starts once recording ends") {
+            controller.isKeeperHolding && self.keeper.isHolding
+        }
+        XCTAssertEqual(hardware.btfoWrites, [1])
+        controller.shutdownForTermination()
+    }
+
+    func testLateAppearingInputDeviceStartsInputKeeperAfterEngageWithZeroInput() async throws {
+        hardware.setInputDeviceAvailable(false)
+
+        var settings = AppSettings.default
+        settings.airbandEnabled = false
+        settings.airbandAutoEnableOnConnect = false
+        settings.airbandPrewarmMic = true
+
+        let controller = AirbandController(
+            hardware: hardware,
+            inputKeeper: keeper,
+            timing: Self.timing,
+            volumeConfig: Self.fastVolumeConfig,
+            micAuthorization: { .authorized },
+            integratesWithSystem: false,
+            startMonitoring: true,
+            hidLister: FakeHIDLister(),
+            initialSettings: settings
+        )
+        try await waitUntilAsync("first device scan without input") { controller.selectedHeadset != nil }
+        XCTAssertNil(controller.selectedHeadset?.inputDeviceID)
+
+        controller.isEnabled = true
+        try await waitUntilAsync("engaged in High Stereo without keeper") {
+            controller.state == .activeHighStereo
+                && self.hardware.btfoWrites == [1]
+                && !controller.isKeeperHolding
+                && !self.keeper.isHolding
+        }
+
+        hardware.setInputDeviceAvailable(true)
+        hardware.fireListeners()
+
+        try await waitUntilAsync("late input device starts InputKeeper") {
             controller.isKeeperHolding && self.keeper.isHolding
         }
         XCTAssertEqual(hardware.btfoWrites, [1])

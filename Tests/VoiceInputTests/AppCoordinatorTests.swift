@@ -387,6 +387,32 @@ final class AppCoordinatorTests: XCTestCase {
 
         coordinator.shutdownForTermination()
     }
+
+    func testFinishRecordingWaitsForRecommendedTailDelayAndLogsIt() async throws {
+        let deps = MockDependencies()
+        deps.audio.recommendedStopTailDelay = 0.08
+        deps.gateway.nextResult = .success(
+            STTResult(text: "尾采测试通过。", provider: "openai:Pro", latencyMs: 80)
+        )
+        deps.paste.nextOutcome = .pasted
+
+        let coordinator = deps.makeCoordinator()
+        await coordinator.start()
+
+        await coordinator.handleHotkeyEvent(.holdStarted)
+        let releaseAt = Date()
+        await coordinator.handleHotkeyEvent(.holdEnded)
+
+        let stopCalledAt = try XCTUnwrap(deps.audio.stopCalledAt)
+        let elapsed = stopCalledAt.timeIntervalSince(releaseAt)
+        XCTAssertGreaterThanOrEqual(elapsed, 0.06)
+        XCTAssertEqual(
+            coordinator.hudState,
+            .success(result: .pasted, preview: "尾采测试通过。")
+        )
+        XCTAssertEqual(deps.paste.deliveredTexts, ["尾采测试通过。"])
+        XCTAssertTrue(coordinator.diagnosticLogs.contains { $0.contains("尾采=80ms") })
+    }
 }
 
 // MARK: - Swift 6 Protocol Mocks
@@ -436,6 +462,8 @@ private final class MockAudioRecordingService: AudioRecordingServicing, @uncheck
 
     private struct State: Sendable {
         var didCancel = false
+        var recommendedStopTailDelay: TimeInterval = 0
+        var stopCalledAt: Date?
         var onStartRecording: (@Sendable () -> Void)?
         var result = RecordingResult(
             wavData: Data("RIFFtestWAVEdata".utf8),
@@ -443,6 +471,15 @@ private final class MockAudioRecordingService: AudioRecordingServicing, @uncheck
             sampleRate: 16_000,
             byteCount: 48_000
         )
+    }
+
+    var recommendedStopTailDelay: TimeInterval {
+        get { lock.withLock { $0.recommendedStopTailDelay } }
+        set { lock.withLock { $0.recommendedStopTailDelay = newValue } }
+    }
+
+    var stopCalledAt: Date? {
+        lock.withLock { $0.stopCalledAt }
     }
 
     var onStartRecording: (@Sendable () -> Void)? {
@@ -485,7 +522,10 @@ private final class MockAudioRecordingService: AudioRecordingServicing, @uncheck
     }
 
     func stopRecording() async throws -> RecordingResult {
-        lock.withLock { $0.result }
+        lock.withLock { state in
+            state.stopCalledAt = Date()
+            return state.result
+        }
     }
 
     func cancelRecording() async {

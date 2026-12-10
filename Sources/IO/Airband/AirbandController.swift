@@ -196,6 +196,8 @@ final class AirbandController {
     @ObservationIgnored private var audioPauseRecheck: Task<Void, Never>?
     /// InputKeeper was skipped because 'avcp' hadn't reached 'tsco'; start it once discovery sees 'tsco'.
     @ObservationIgnored private var keeperDeferredUntilSCO = false
+    @ObservationIgnored private var keeperStartInFlight = false
+    @ObservationIgnored private var lastAttemptedKeeperInputID: AudioDeviceID = 0
     @ObservationIgnored private var lowStereoRecoveryUsed = false
     @ObservationIgnored private var lowStereoLoggedForGeneration: UInt64?
 
@@ -470,6 +472,8 @@ final class AirbandController {
         micAuthStatus = auth
         guard isMonitoringActive, !isRecordingActive else { return }
         if auth == .authorized && isEnabled && prewarmMic && activeBtfoDeviceID != 0 && !engageInFlight {
+            keeperStartInFlight = false
+            lastAttemptedKeeperInputID = 0
             startKeeperForCurrentDevice()
         }
     }
@@ -497,6 +501,7 @@ final class AirbandController {
     func endRecordingSession() {
         isRecordingActive = false
         engine.setRecordingActive(false)
+        lastAttemptedKeeperInputID = 0
         guard isMonitoringActive else { return }
         if isEnabled && prewarmMic && activeBtfoDeviceID != 0 && !isKeeperHolding && !engageInFlight && !isPausedForSystemEvent {
             startKeeperForCurrentDevice()
@@ -526,6 +531,8 @@ final class AirbandController {
         activeBtfoDeviceID = 0
         activeInputDeviceID = 0
         engageInFlight = false
+        keeperStartInFlight = false
+        lastAttemptedKeeperInputID = 0
         isKeeperHolding = false
         engine.shutdownSynchronously(inputID: inputID)
         volumeController.reset()
@@ -601,6 +608,8 @@ final class AirbandController {
             activeBtfoDeviceID = 0
             activeInputDeviceID = 0
             engageInFlight = false
+            keeperStartInFlight = false
+            lastAttemptedKeeperInputID = 0
             isKeeperHolding = false
             engine.forget(outputID: goneID)
         }
@@ -655,7 +664,22 @@ final class AirbandController {
             return
         }
 
-        if keeperDeferredUntilSCO && headset.isInSCO && !engageInFlight {
+        if let discoveredInputID = headset.inputDeviceID,
+           discoveredInputID != 0,
+           activeInputDeviceID != discoveredInputID,
+           !isKeeperHolding {
+            activeInputDeviceID = discoveredInputID
+        }
+
+        let needsLateKeeperStart = prewarmMic
+            && !isKeeperHolding
+            && !keeperStartInFlight
+            && !isRecordingActive
+            && micAuthStatus == .authorized
+            && (headset.inputDeviceID ?? 0) != 0
+            && headset.inputDeviceID != lastAttemptedKeeperInputID
+
+        if (keeperDeferredUntilSCO || needsLateKeeperStart) && headset.isInSCO && !engageInFlight {
             keeperDeferredUntilSCO = false
             if prewarmMic && !isRecordingActive {
                 startKeeperForCurrentDevice()
@@ -758,10 +782,14 @@ final class AirbandController {
         guard isMonitoringActive, isEnabled, activeBtfoDeviceID != 0, !engageInFlight else { return }
         if prewarmMic {
             if !isRecordingActive {
+                keeperStartInFlight = false
+                lastAttemptedKeeperInputID = 0
                 startKeeperForCurrentDevice()
             }
         } else {
             keeperDeferredUntilSCO = false
+            keeperStartInFlight = false
+            lastAttemptedKeeperInputID = 0
             engine.stopKeeper { [weak self] in
                 Self.onMain { self?.isKeeperHolding = false }
             }
@@ -822,6 +850,8 @@ final class AirbandController {
         activeInputDeviceID = inputID
         engageInFlight = true
         keeperDeferredUntilSCO = false
+        keeperStartInFlight = false
+        lastAttemptedKeeperInputID = 0
         state = .enabling
 
         let micAuth = micAuthorization()
@@ -889,6 +919,8 @@ final class AirbandController {
         pendingAudioPauseDeviceID = 0
         cancelAudioPauseRecheck()
         keeperDeferredUntilSCO = false
+        keeperStartInFlight = false
+        lastAttemptedKeeperInputID = 0
         engageInFlight = false
         isKeeperHolding = false
 
@@ -916,7 +948,7 @@ final class AirbandController {
     }
 
     private func startKeeperForCurrentDevice() {
-        guard !isRecordingActive else { return }
+        guard !isRecordingActive, !keeperStartInFlight else { return }
         let outputID = activeBtfoDeviceID
         guard outputID != 0, let inputID = selectedHeadset?.inputDeviceID, inputID != 0 else {
             return
@@ -926,9 +958,13 @@ final class AirbandController {
         switch auth {
         case .authorized:
             let gen = opGeneration
+            activeInputDeviceID = inputID
+            lastAttemptedKeeperInputID = inputID
+            keeperStartInFlight = true
             engine.startKeeper(outputID: outputID, inputID: inputID) { [weak self] held in
                 Self.onMain {
                     guard let self, self.opGeneration == gen else { return }
+                    self.keeperStartInFlight = false
                     self.isKeeperHolding = held
                 }
             }
@@ -944,6 +980,8 @@ final class AirbandController {
 
     private func handleInputDeviceDied(_ deadID: AudioDeviceID) {
         isKeeperHolding = false
+        keeperStartInFlight = false
+        lastAttemptedKeeperInputID = 0
         if activeBtfoDeviceID != 0, activeInputDeviceID == deadID {
             disengage(reason: "input device died")
         } else {

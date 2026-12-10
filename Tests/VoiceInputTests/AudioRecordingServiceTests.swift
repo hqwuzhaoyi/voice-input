@@ -309,6 +309,113 @@ final class AudioRecordingServiceTests: XCTestCase {
         keeper.stopHolding()
     }
 
+    func testRecommendedStopTailDelayDistinguishesBluetoothAndLocalInputs() async throws {
+        let deviceID: AudioDeviceID = 999
+        let asbd = AudioStreamBasicDescription(
+            mSampleRate: 24_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+
+        let transportBox = OSAllocatedUnfairLock(initialState: UInt32(kAudioDeviceTransportTypeBluetooth))
+        let keeper = FakeLiveInputCaptureKeeper(deviceID: deviceID, asbd: asbd)
+        let service = AudioRecordingService(
+            sharedInputKeeper: keeper,
+            deviceIDResolver: { _ in deviceID },
+            deviceTransportTypeResolver: { _ in transportBox.withLock { $0 } },
+            micAuthorizationProvider: { true }
+        )
+
+        XCTAssertEqual(service.recommendedStopTailDelay, 0, accuracy: 0.0001)
+
+        try await service.startRecording(deviceUID: nil)
+        XCTAssertEqual(service.recommendedStopTailDelay, AudioRecordingService.bluetoothStopTailDelay, accuracy: 0.0001)
+        keeper.emitSineWave(sampleRate: 24_000, channels: 1, framesPerChunk: 1_200, chunkCount: 8)
+        try await Task.sleep(for: .milliseconds(50))
+        _ = try await service.stopRecording()
+        XCTAssertEqual(service.recommendedStopTailDelay, 0, accuracy: 0.0001)
+
+        transportBox.withLock { $0 = kAudioDeviceTransportTypeBuiltIn }
+        try await service.startRecording(deviceUID: nil)
+        XCTAssertEqual(service.recommendedStopTailDelay, AudioRecordingService.localMicStopTailDelay, accuracy: 0.0001)
+        await service.cancelRecording()
+        XCTAssertEqual(service.recommendedStopTailDelay, 0, accuracy: 0.0001)
+    }
+
+    func testStopRecordingAppendsTrailingSilenceToWAVWithoutInflatingReportedDuration() async throws {
+        let deviceID: AudioDeviceID = 999
+        let asbd = AudioStreamBasicDescription(
+            mSampleRate: 24_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        let keeper = FakeLiveInputCaptureKeeper(deviceID: deviceID, asbd: asbd)
+        let service = AudioRecordingService(
+            sharedInputKeeper: keeper,
+            deviceIDResolver: { _ in deviceID },
+            deviceTransportTypeResolver: { _ in kAudioDeviceTransportTypeBluetooth },
+            micAuthorizationProvider: { true }
+        )
+
+        try await service.startRecording(deviceUID: nil)
+        keeper.emitSineWave(sampleRate: 24_000, channels: 1, framesPerChunk: 1_200, chunkCount: 10)
+        try await Task.sleep(for: .milliseconds(80))
+
+        let result = try await service.stopRecording()
+        XCTAssertGreaterThan(result.duration, 0.45)
+        XCTAssertLessThan(result.duration, 0.55)
+
+        let expectedSilenceBytes = Int((AudioRecordingService.trailingSilenceDuration * 16_000.0).rounded()) * MemoryLayout<Int16>.size
+        XCTAssertEqual(expectedSilenceBytes, 5_120)
+        XCTAssertGreaterThan(result.wavData.count, 44 + expectedSilenceBytes + 14_000)
+
+        let trailingSlice = result.wavData.suffix(expectedSilenceBytes)
+        XCTAssertTrue(trailingSlice.allSatisfy { $0 == 0 }, "WAV payload must end with zero-padded trailing silence")
+
+        let audioRegion = result.wavData.dropFirst(44).dropLast(expectedSilenceBytes)
+        XCTAssertTrue(audioRegion.contains { $0 != 0 }, "Captured speech region must preserve non-zero samples")
+    }
+
+    func testStaleInputKeeperDeviceDeathCallbackDoesNotReleaseNewlyHeldDevice() throws {
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            throw XCTSkip("Microphone permission unavailable in this environment.")
+        }
+        let dev = Self.realDefaultInputDeviceID()
+        guard dev != 0 else {
+            throw XCTSkip("No real CoreAudio input device available in headless runner.")
+        }
+
+        let keeper = InputKeeper()
+        defer { keeper.stopHolding() }
+
+        let diedCount = OSAllocatedUnfairLock(initialState: 0)
+        keeper.onDeviceDied = { _ in
+            diedCount.withLock { $0 += 1 }
+        }
+
+        XCTAssertTrue(keeper.startHolding(inputDeviceID: dev))
+        XCTAssertEqual(keeper.currentHeldDeviceID, dev)
+
+        // Simulate a stale death callback arriving after switching from an older device ID.
+        keeper.handleDeviceAliveChanged(for: dev &+ 999, isAlive: false)
+
+        XCTAssertTrue(keeper.isHolding)
+        XCTAssertEqual(keeper.currentHeldDeviceID, dev)
+        XCTAssertEqual(diedCount.withLock { $0 }, 0)
+    }
+
     private static func realDefaultInputDeviceID() -> AudioDeviceID {
         coreAudioUInt32(AudioObjectID(kAudioObjectSystemObject), selector: kAudioHardwarePropertyDefaultInputDevice) ?? 0
     }

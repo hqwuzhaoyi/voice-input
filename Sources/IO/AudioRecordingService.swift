@@ -12,28 +12,39 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
     private static let chunkBytes24k = 4_800 // ~100 ms at 24 kHz mono Int16 (48,000 B/s)
     private static let levelEmitInterval: TimeInterval = 1.0 / 30.0
     static let minimumRecordingDuration: TimeInterval = 0.25
+    static let bluetoothStopTailDelay: TimeInterval = 0.35
+    static let localMicStopTailDelay: TimeInterval = 0.18
+    static let trailingSilenceDuration: TimeInterval = 0.16
 
     private let lock = NSLock()
     private let sharedInputKeeper: (any LiveInputCaptureSharing)?
     private let deviceIDResolver: @Sendable (String?) -> AudioDeviceID
+    private let deviceTransportTypeResolver: @Sendable (AudioDeviceID) -> UInt32?
     private let micAuthorizationProvider: @Sendable () async -> Bool
     private var levelContinuations: [UUID: AsyncStream<AudioLevelFrame>.Continuation] = [:]
     private var chunkContinuations: [UUID: AsyncStream<AudioPCMChunk>.Continuation] = [:]
     private var activeSession: (any ActiveCaptureSession)?
     private var capturePathDescription: String = ""
+    private var activeStopTailDelay: TimeInterval = 0
 
     init(
         sharedInputKeeper: (any LiveInputCaptureSharing)? = nil,
         deviceIDResolver: @escaping @Sendable (String?) -> AudioDeviceID = { AudioRecordingService.resolveTargetDeviceID(deviceUID: $0) },
+        deviceTransportTypeResolver: @escaping @Sendable (AudioDeviceID) -> UInt32? = { AudioRecordingService.transportType(for: $0) },
         micAuthorizationProvider: @escaping @Sendable () async -> Bool = { await AudioRecordingService.ensureMicrophonePermission() }
     ) {
         self.sharedInputKeeper = sharedInputKeeper
         self.deviceIDResolver = deviceIDResolver
+        self.deviceTransportTypeResolver = deviceTransportTypeResolver
         self.micAuthorizationProvider = micAuthorizationProvider
     }
 
     var lastCapturePathDescription: String {
         lock.withLock { capturePathDescription }
+    }
+
+    var recommendedStopTailDelay: TimeInterval {
+        lock.withLock { activeStopTailDelay }
     }
 
     deinit {
@@ -43,6 +54,7 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
         lock.lock()
         session = activeSession
         activeSession = nil
+        activeStopTailDelay = 0
         levelValues = Array(levelContinuations.values)
         chunkValues = Array(chunkContinuations.values)
         levelContinuations.removeAll()
@@ -97,6 +109,7 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
         // Tear down any lingering session before starting a new capture.
         let previousSession = takeActiveSession()
         previousSession?.stopAndReset(discardBuffers: true)
+        setActiveStopTailDelay(0)
 
         let onLevelFrame: @Sendable (AudioLevelFrame) -> Void = { [weak self] frame in
             self?.broadcastLevelFrame(frame)
@@ -106,6 +119,7 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
         }
 
         let targetDeviceID = deviceIDResolver(deviceUID)
+        let tailDelay = Self.stopTailDelay(forTransportType: deviceTransportTypeResolver(targetDeviceID))
 
         if let keeper = sharedInputKeeper,
            targetDeviceID != 0,
@@ -125,6 +139,7 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
                     try sharedSession.start()
                     activateSystemInputMuteHandling()
                     setCapturePathDescription(sharedSession.pathDescription)
+                    setActiveStopTailDelay(tailDelay)
                     return
                 } catch {
                     clearActiveSessionIfMatching(sharedSession)
@@ -152,16 +167,21 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
             try engineSession.start()
             activateSystemInputMuteHandling()
             setCapturePathDescription(engineSession.pathDescription)
+            setActiveStopTailDelay(tailDelay)
         } catch {
             clearActiveSessionIfMatching(engineSession)
             engineSession.stopAndReset(discardBuffers: true)
+            setActiveStopTailDelay(0)
             deactivateSystemInputMuteHandling()
             throw error
         }
     }
 
     func stopRecording() async throws -> RecordingResult {
-        defer { deactivateSystemInputMuteHandling() }
+        defer {
+            setActiveStopTailDelay(0)
+            deactivateSystemInputMuteHandling()
+        }
         guard let session = takeActiveSession() else {
             throw VoiceInputError.emptyAudioData
         }
@@ -183,8 +203,14 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
             throw VoiceInputError.recordingTooShort
         }
 
+        var paddedPCM16k = captured.pcm16kData
+        let trailingSilenceByteCount = Int((Self.trailingSilenceDuration * 16_000.0).rounded()) * MemoryLayout<Int16>.size
+        if trailingSilenceByteCount > 0 {
+            paddedPCM16k.append(Data(count: trailingSilenceByteCount))
+        }
+
         let wavData = WAVEncoder.encodePCM16(
-            pcmData: captured.pcm16kData,
+            pcmData: paddedPCM16k,
             sampleRate: 16_000,
             channels: 1
         )
@@ -197,6 +223,7 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
     }
 
     func cancelRecording() async {
+        setActiveStopTailDelay(0)
         deactivateSystemInputMuteHandling()
         let session = takeActiveSession()
         session?.stopAndReset(discardBuffers: true)
@@ -245,6 +272,35 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
         lock.withLock {
             capturePathDescription = description
         }
+    }
+
+    private func setActiveStopTailDelay(_ delay: TimeInterval) {
+        lock.withLock {
+            activeStopTailDelay = delay
+        }
+    }
+
+    static func stopTailDelay(forTransportType transportType: UInt32?) -> TimeInterval {
+        switch transportType {
+        case kAudioDeviceTransportTypeBluetooth,
+             kAudioDeviceTransportTypeBluetoothLE:
+            return bluetoothStopTailDelay
+        default:
+            return localMicStopTailDelay
+        }
+    }
+
+    private static func transportType(for deviceID: AudioDeviceID) -> UInt32? {
+        guard deviceID != 0 else { return nil }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var transportType: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &transportType)
+        return status == noErr ? transportType : nil
     }
 
     private static func resolveTargetDeviceID(deviceUID: String?) -> AudioDeviceID {
@@ -585,6 +641,19 @@ private final class AudioCaptureProcessor: @unchecked Sendable {
         isStopped = true
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = startedUptime > 0 ? max(0, now - startedUptime) : 0
+
+        if !pending24kData.isEmpty || !pcm16kData.isEmpty {
+            if let tail24k = flushConverter(converter24k, outputFormat: format24k) {
+                pending24kData.append(tail24k)
+            }
+            if let tail16k = flushConverter(converter16k, outputFormat: format16k) {
+                let remainingCapacity = AudioRecordingService.maxPCM16kBytesStorage - pcm16kData.count
+                if remainingCapacity > 0 {
+                    pcm16kData.append(tail16k.prefix(remainingCapacity))
+                }
+            }
+        }
+
         let remaining24k = pending24kData.isEmpty ? nil : AudioPCMChunk(pcm16Data: pending24kData, sampleRate: 24_000)
         pending24kData.removeAll(keepingCapacity: false)
         let result16k = pcm16kData
@@ -676,9 +745,45 @@ private final class AudioCaptureProcessor: @unchecked Sendable {
         }
 
         guard conversionError == nil,
-              status != .error,
-              outputBuffer.frameLength > 0
+              status != .error
         else {
+            return nil
+        }
+
+        return extractPCM16Bytes(from: outputBuffer)
+    }
+
+    private func flushConverter(
+        _ converter: AVAudioConverter,
+        outputFormat: AVAudioFormat
+    ) -> Data? {
+        var flushed = Data()
+        let frameCapacity: AVAudioFrameCount = 1_024
+
+        for _ in 0..<8 {
+            guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: frameCapacity) else {
+                break
+            }
+            var conversionError: NSError?
+            let status = converter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            guard conversionError == nil, status != .error else { break }
+
+            if let chunk = extractPCM16Bytes(from: outputBuffer) {
+                flushed.append(chunk)
+            }
+            if status == .endOfStream || outputBuffer.frameLength == 0 {
+                break
+            }
+        }
+
+        return flushed.isEmpty ? nil : flushed
+    }
+
+    private func extractPCM16Bytes(from outputBuffer: AVAudioPCMBuffer) -> Data? {
+        guard outputBuffer.frameLength > 0 else {
             return nil
         }
 

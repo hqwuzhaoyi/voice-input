@@ -357,12 +357,28 @@ final class AppCoordinator {
         levelStreamTask?.cancel()
         levelStreamTask = nil
 
+        let tailDelay = max(0, audioService.recommendedStopTailDelay)
+        let tailDelayMs = Int((tailDelay * 1000).rounded())
+        if tailDelayMs > 0 {
+            try? await Task.sleep(for: .milliseconds(tailDelayMs))
+            if Task.isCancelled {
+                pcmForwardTask?.cancel()
+                pcmForwardTask = nil
+                await teardownRealtimeSession()
+                await audioService.cancelRecording()
+                airband.endRecordingSession()
+                resetLiveMeters()
+                return
+            }
+        }
+
         let recording: RecordingResult
         do {
             // Stop first so AudioRecordingService flushes any trailing 24 kHz chunk into pcmChunkStream.
             recording = try await audioService.stopRecording()
             airband.endRecordingSession()
-            logEvent("结束录音: \(String(format: "%.2fs", recording.duration)), \(recording.byteCount) B")
+            let tailSegment = tailDelayMs > 0 ? ", 尾采=\(tailDelayMs)ms" : ""
+            logEvent("结束录音: \(String(format: "%.2fs", recording.duration)), \(recording.byteCount) B\(tailSegment)")
         } catch {
             airband.endRecordingSession()
             logEvent("停止录音失败: \(error.localizedDescription)")

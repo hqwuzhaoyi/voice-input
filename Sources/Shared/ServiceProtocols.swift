@@ -51,6 +51,9 @@ protocol AudioRecordingServicing: Sendable {
     /// Optional diagnostic description of the most recently started capture path (e.g. "直通预热/48kHz").
     var lastCapturePathDescription: String { get }
 
+    /// Device-aware trailing capture grace window to wait before stopping audio capture on key release.
+    var recommendedStopTailDelay: TimeInterval { get }
+
     /// Lists available audio input devices and marks the system default input.
     func availableInputDevices() async -> [AudioDeviceInfo]
 
@@ -66,6 +69,7 @@ protocol AudioRecordingServicing: Sendable {
 
 extension AudioRecordingServicing {
     var lastCapturePathDescription: String { "" }
+    var recommendedStopTailDelay: TimeInterval { 0 }
 }
 
 /// Monitors global Fn/Globe hold-to-talk, double-tap hands-free lock, Esc cancel, and fallback shortcuts.

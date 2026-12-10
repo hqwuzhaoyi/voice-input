@@ -105,11 +105,10 @@ final class InputKeeper: LiveInputCaptureSharing, @unchecked Sendable {
             queue: listenerQueue
         ) { [weak self] in
             guard let self else { return }
-            if !CoreAudioBluetoothHardware.shared.isAlive(inputDeviceID) {
-                AirbandEventLog.shared.log("InputKeeper: device \(inputDeviceID) died; releasing hold")
-                self.stopHolding()
-                self.onDeviceDied?(inputDeviceID)
-            }
+            self.handleDeviceAliveChanged(
+                for: inputDeviceID,
+                isAlive: CoreAudioBluetoothHardware.shared.isAlive(inputDeviceID)
+            )
         }
 
         lock.lock()
@@ -238,6 +237,26 @@ final class InputKeeper: LiveInputCaptureSharing, @unchecked Sendable {
         opLock.lock()
         defer { opLock.unlock() }
         stopHoldingLocked()
+    }
+
+    /// Ignores stale death notifications from a previously held device so switching headsets
+    /// never releases a newly started IOProc.
+    func handleDeviceAliveChanged(for deviceID: AudioDeviceID, isAlive: Bool) {
+        guard !isAlive else { return }
+
+        opLock.lock()
+        let matchesCurrentHold: Bool = lock.withLock {
+            heldDeviceID == deviceID && ioProcID != nil
+        }
+        guard matchesCurrentHold else {
+            opLock.unlock()
+            return
+        }
+        AirbandEventLog.shared.log("InputKeeper: device \(deviceID) died; releasing hold")
+        stopHoldingLocked()
+        opLock.unlock()
+
+        onDeviceDied?(deviceID)
     }
 
     private func dispatchInputData(_ inInputData: UnsafePointer<AudioBufferList>) {
