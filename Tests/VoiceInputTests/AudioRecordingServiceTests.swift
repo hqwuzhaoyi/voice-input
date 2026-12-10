@@ -246,6 +246,104 @@ final class AudioRecordingServiceTests: XCTestCase {
         }
         XCTAssertNil(emptyResult)
     }
+
+    func testInputKeeperKeepsProcessInputIdleUntilTapAttached() throws {
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            throw XCTSkip("Microphone permission unavailable in this environment.")
+        }
+        let dev = Self.realDefaultInputDeviceID()
+        guard dev != 0 else {
+            throw XCTSkip("No real CoreAudio input device available in headless runner.")
+        }
+        let procObj = Self.realProcessObjectID()
+        guard procObj != 0 else {
+            throw XCTSkip("Could not resolve CoreAudio process object for current PID.")
+        }
+
+        let keeper = InputKeeper()
+        defer { keeper.stopHolding() }
+
+        XCTAssertTrue(keeper.startHolding(inputDeviceID: dev))
+        Thread.sleep(forTimeInterval: 0.15)
+
+        XCTAssertEqual(
+            Self.coreAudioUInt32(dev, selector: kAudioDevicePropertyDeviceIsRunningSomewhere),
+            1,
+            "Input device should remain running to keep transport warm"
+        )
+        XCTAssertEqual(
+            Self.coreAudioUInt32(procObj, selector: kAudioProcessPropertyIsRunningInput),
+            0,
+            "Process must not report running input while InputKeeper is idle"
+        )
+
+        let callbackCount = OSAllocatedUnfairLock(initialState: 0)
+        let tapID = try XCTUnwrap(
+            keeper.attachCaptureTap(deviceID: dev) { _ in
+                callbackCount.withLock { $0 += 1 }
+            }
+        )
+        Thread.sleep(forTimeInterval: 0.15)
+
+        XCTAssertEqual(
+            Self.coreAudioUInt32(procObj, selector: kAudioProcessPropertyIsRunningInput),
+            1,
+            "Process must report running input once capture tap is attached"
+        )
+        XCTAssertGreaterThan(callbackCount.withLock { $0 }, 0)
+
+        keeper.detachCaptureTap(id: tapID)
+        Thread.sleep(forTimeInterval: 0.1)
+
+        XCTAssertEqual(
+            Self.coreAudioUInt32(procObj, selector: kAudioProcessPropertyIsRunningInput),
+            0,
+            "Process must return to idle input immediately after capture tap detaches"
+        )
+        XCTAssertEqual(
+            Self.coreAudioUInt32(dev, selector: kAudioDevicePropertyDeviceIsRunningSomewhere),
+            1,
+            "Device should remain warm after detaching capture tap"
+        )
+
+        keeper.stopHolding()
+    }
+
+    private static func realDefaultInputDeviceID() -> AudioDeviceID {
+        coreAudioUInt32(AudioObjectID(kAudioObjectSystemObject), selector: kAudioHardwarePropertyDefaultInputDevice) ?? 0
+    }
+
+    private static func realProcessObjectID() -> AudioObjectID {
+        var pid = getpid()
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var obj: AudioObjectID = 0
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            UInt32(MemoryLayout<pid_t>.size),
+            &pid,
+            &size,
+            &obj
+        )
+        return status == noErr ? obj : 0
+    }
+
+    private static func coreAudioUInt32(_ objectID: AudioObjectID, selector: AudioObjectPropertySelector) -> UInt32? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var val: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioObjectGetPropertyData(objectID, &addr, 0, nil, &size, &val)
+        return status == noErr ? val : nil
+    }
 }
 
 private final class FakeLiveInputCaptureKeeper: LiveInputCaptureSharing, @unchecked Sendable {
