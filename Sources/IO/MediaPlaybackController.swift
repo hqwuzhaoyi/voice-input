@@ -1,17 +1,65 @@
 import AppKit
 import CoreAudio
+import Darwin
 import Foundation
 import IOKit.hidsystem
+
+/// Explicit media transport command sent by `MediaPlaybackController`.
+enum MediaPlaybackCommand: Equatable, Sendable {
+    case pause
+    case play
+}
+
+/// Bridges explicit `MRMediaRemoteSendCommand` (`kMRPlay` / `kMRPause`) calls without private linking.
+private enum MediaRemoteBridge {
+    private static let kMRPlay: UInt32 = 0
+    private static let kMRPause: UInt32 = 1
+
+    typealias SendCommandFn = @convention(c) (UInt32, CFDictionary?) -> Bool
+
+    private static let sendCommandFn: SendCommandFn? = {
+        guard let handle = dlopen(
+            "/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote",
+            RTLD_NOW
+        ),
+        let symbol = dlsym(handle, "MRMediaRemoteSendCommand")
+        else {
+            return nil
+        }
+        return unsafeBitCast(symbol, to: SendCommandFn.self)
+    }()
+
+    static var isAvailable: Bool {
+        sendCommandFn != nil
+    }
+
+    @discardableResult
+    static func send(_ command: MediaPlaybackCommand) -> Bool {
+        guard let sendCommandFn else { return false }
+        let code: UInt32 = switch command {
+        case .play: kMRPlay
+        case .pause: kMRPause
+        }
+        return sendCommandFn(code, nil)
+    }
+}
 
 /// A macOS process currently running active CoreAudio output.
 struct ActiveAudioOutputProcess: Hashable, Sendable {
     let pid: pid_t
     let bundleID: String
+    let isRunningInput: Bool
+
+    init(pid: pid_t, bundleID: String, isRunningInput: Bool = false) {
+        self.pid = pid
+        self.bundleID = bundleID
+        self.isRunningInput = isRunningInput
+    }
 }
 
 /// Automatically pauses active media playback (podcasts, music, video) while dictation is recording
-/// and resumes it cleanly after recording stops using CoreAudio process output detection and the
-/// system Play/Pause media key in a closed loop.
+/// and resumes it cleanly after recording stops using CoreAudio process output detection and explicit
+/// MediaRemote `Pause` / `Play` commands.
 actor MediaPlaybackController: MediaPlaybackControlling {
     private static let excludedBundleIDs: Set<String> = [
         // Self & macOS audio/voice daemons
@@ -29,6 +77,11 @@ actor MediaPlaybackController: MediaPlaybackControlling {
         "com.apple.accessibility.heard",
         "com.apple.replayd",
         "com.apple.notificationcenterui",
+        "com.apple.coresimulator.simaudioprocessorservices.simaudioprocessorservice",
+        "com.apple.springboard",
+        "com.apple.cloudpaird",
+        "com.apple.mediaanalysisd",
+        "com.apple.cmio.continuitycaptureagent",
         // Calls, meetings & chat notifications
         "com.apple.facetime",
         "us.zoom.xos",
@@ -46,7 +99,7 @@ actor MediaPlaybackController: MediaPlaybackControlling {
     ]
 
     private let activeOutputProcessesProvider: @Sendable () -> [ActiveAudioOutputProcess]
-    private let sendPlayPauseCommand: @Sendable () -> Void
+    private let sendMediaCommand: @Sendable (MediaPlaybackCommand) -> Void
     private let pauseConfirmationTimeoutMilliseconds: UInt64
     private let pausePollIntervalMilliseconds: UInt64
     private let pauseSettleDelayMilliseconds: UInt64
@@ -61,16 +114,16 @@ actor MediaPlaybackController: MediaPlaybackControlling {
         activeOutputProcessesProvider: @escaping @Sendable () -> [ActiveAudioOutputProcess] = {
             MediaPlaybackController.queryActiveOutputProcesses()
         },
-        sendPlayPauseCommand: @escaping @Sendable () -> Void = {
-            MediaPlaybackController.postSystemPlayPauseMediaKey()
+        sendMediaCommand: @escaping @Sendable (MediaPlaybackCommand) -> Void = {
+            MediaPlaybackController.sendSystemMediaCommand($0)
         },
-        pauseConfirmationTimeoutMilliseconds: UInt64 = 500,
+        pauseConfirmationTimeoutMilliseconds: UInt64 = 300,
         pausePollIntervalMilliseconds: UInt64 = 20,
         pauseSettleDelayMilliseconds: UInt64 = 80,
         selfPID: pid_t = ProcessInfo.processInfo.processIdentifier
     ) {
         self.activeOutputProcessesProvider = activeOutputProcessesProvider
-        self.sendPlayPauseCommand = sendPlayPauseCommand
+        self.sendMediaCommand = sendMediaCommand
         self.pauseConfirmationTimeoutMilliseconds = pauseConfirmationTimeoutMilliseconds
         self.pausePollIntervalMilliseconds = pausePollIntervalMilliseconds
         self.pauseSettleDelayMilliseconds = pauseSettleDelayMilliseconds
@@ -98,7 +151,7 @@ actor MediaPlaybackController: MediaPlaybackControlling {
         let gen = operationGeneration
         didPauseMedia = true
         pausedTargets = Set(activeMedia)
-        sendPlayPauseCommand()
+        sendMediaCommand(.pause)
 
         let deadline = ProcessInfo.processInfo.systemUptime
             + Double(pauseConfirmationTimeoutMilliseconds) / 1000.0
@@ -121,18 +174,11 @@ actor MediaPlaybackController: MediaPlaybackControlling {
             currentActive = queryFilteredActiveProcesses()
         }
 
-        // If every target process is still outputting audio, the active app ignored Play/Pause
-        // (for instance a web video call or non-media player). Clear ownership so we never fire a
-        // spurious Play/Pause key when dictation ends.
-        if !pausedTargets.isEmpty && pausedTargets.isSubset(of: currentActive) {
-            didPauseMedia = false
-            pausedTargets.removeAll()
-            return false
-        }
-
-        // Wait a short Bluetooth/hardware buffer-drain margin so playback fully goes silent
-        // before microphone capture / HFP switching begins.
-        if pauseSettleDelayMilliseconds > 0 {
+        // If the target stopped its CoreAudio output stream before the timeout, wait a brief settle
+        // margin for Bluetooth/hardware buffers to drain. Players that keep an audio keep-alive
+        // stream open (Chrome, Spotify, AVAudioPlayer, etc.) already had the timeout window to
+        // silence audio — keep `didPauseMedia = true` so explicit `.play` still resumes them.
+        if pausedTargets.isDisjoint(with: currentActive), pauseSettleDelayMilliseconds > 0 {
             let settleMs = pauseSettleDelayMilliseconds
             try? await Task.sleep(for: .milliseconds(settleMs))
             guard operationGeneration == gen, didPauseMedia, !Task.isCancelled else {
@@ -188,15 +234,7 @@ actor MediaPlaybackController: MediaPlaybackControlling {
         resumeTask = nil
         didPauseMedia = false
         pausedTargets.removeAll()
-
-        let currentActive = Self.filterPausableMediaProcesses(
-            activeOutputProcessesProvider(),
-            selfPID: selfPID
-        )
-        // Only send Play/Pause if media has remained paused (the user did not manually resume playback).
-        if currentActive.isEmpty {
-            sendPlayPauseCommand()
-        }
+        sendMediaCommand(.play)
     }
 
     // MARK: - Process Filtering & System Integration
@@ -206,7 +244,7 @@ actor MediaPlaybackController: MediaPlaybackControlling {
         selfPID: pid_t = ProcessInfo.processInfo.processIdentifier
     ) -> [ActiveAudioOutputProcess] {
         processes.filter { process in
-            if process.pid == selfPID {
+            if process.pid == selfPID || process.isRunningInput {
                 return false
             }
             let normalizedBundleID = process.bundleID
@@ -290,10 +328,40 @@ actor MediaPlaybackController: MediaPlaybackControlling {
                 bundleID = ""
             }
 
-            active.append(ActiveAudioOutputProcess(pid: pid, bundleID: bundleID))
+            var inputAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyIsRunningInput,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var isRunningInputRaw: UInt32 = 0
+            var inputSize = UInt32(MemoryLayout<UInt32>.size)
+            let isRunningInput = AudioObjectGetPropertyData(
+                objectID,
+                &inputAddr,
+                0,
+                nil,
+                &inputSize,
+                &isRunningInputRaw
+            ) == noErr && isRunningInputRaw != 0
+
+            active.append(
+                ActiveAudioOutputProcess(
+                    pid: pid,
+                    bundleID: bundleID,
+                    isRunningInput: isRunningInput
+                )
+            )
         }
 
         return active
+    }
+
+    private static func sendSystemMediaCommand(_ command: MediaPlaybackCommand) {
+        if MediaRemoteBridge.isAvailable {
+            MediaRemoteBridge.send(command)
+            return
+        }
+        postSystemPlayPauseMediaKey()
     }
 
     private static func postSystemPlayPauseMediaKey() {

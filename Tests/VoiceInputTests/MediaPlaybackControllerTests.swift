@@ -8,16 +8,13 @@ final class MediaPlaybackControllerTests: XCTestCase {
         let activeState = OSAllocatedUnfairLock(initialState: [
             ActiveAudioOutputProcess(pid: 501, bundleID: "com.apple.podcasts")
         ])
-        let commandCount = OSAllocatedUnfairLock(initialState: 0)
+        let commands = OSAllocatedUnfairLock(initialState: [MediaPlaybackCommand]())
 
         let controller = MediaPlaybackController(
             activeOutputProcessesProvider: { activeState.withLock { $0 } },
-            sendPlayPauseCommand: {
-                let count = commandCount.withLock { c -> Int in
-                    c += 1
-                    return c
-                }
-                if count == 1 {
+            sendMediaCommand: { command in
+                commands.withLock { $0.append(command) }
+                if command == .pause {
                     activeState.withLock { $0 = [] }
                 }
             },
@@ -29,19 +26,21 @@ final class MediaPlaybackControllerTests: XCTestCase {
 
         let didPause = await controller.pauseIfPlaying()
         XCTAssertTrue(didPause)
-        XCTAssertEqual(commandCount.withLock { $0 }, 1)
+        XCTAssertEqual(commands.withLock { $0 }, [.pause])
 
         await controller.resumeIfPaused(afterDelayMilliseconds: 25)
         try await Task.sleep(for: .milliseconds(60))
 
-        XCTAssertEqual(commandCount.withLock { $0 }, 2)
+        XCTAssertEqual(commands.withLock { $0 }, [.pause, .play])
     }
 
     func testDoesNothingWhenNoMediaIsPlaying() async throws {
-        let commandCount = OSAllocatedUnfairLock(initialState: 0)
+        let commands = OSAllocatedUnfairLock(initialState: [MediaPlaybackCommand]())
         let controller = MediaPlaybackController(
             activeOutputProcessesProvider: { [] },
-            sendPlayPauseCommand: { commandCount.withLock { $0 += 1 } },
+            sendMediaCommand: { command in
+                commands.withLock { $0.append(command) }
+            },
             pauseConfirmationTimeoutMilliseconds: 50,
             pausePollIntervalMilliseconds: 10,
             pauseSettleDelayMilliseconds: 10,
@@ -53,7 +52,7 @@ final class MediaPlaybackControllerTests: XCTestCase {
         await controller.resumeIfPaused(afterDelayMilliseconds: 10)
         try await Task.sleep(for: .milliseconds(40))
 
-        XCTAssertEqual(commandCount.withLock { $0 }, 0)
+        XCTAssertEqual(commands.withLock { $0 }, [])
     }
 
     func testExcludesSelfSystemSoundsAndVoiceCallApps() async throws {
@@ -64,16 +63,20 @@ final class MediaPlaybackControllerTests: XCTestCase {
             ActiveAudioOutputProcess(pid: 103, bundleID: "com.apple.FaceTime"),
             ActiveAudioOutputProcess(pid: 104, bundleID: "com.tencent.meeting"),
             ActiveAudioOutputProcess(pid: 105, bundleID: "com.tencent.xinWeChat"),
-            ActiveAudioOutputProcess(pid: 106, bundleID: "com.apple.avconferenced")
+            ActiveAudioOutputProcess(pid: 106, bundleID: "com.apple.avconferenced"),
+            ActiveAudioOutputProcess(pid: 107, bundleID: "com.apple.cloudpaird"),
+            ActiveAudioOutputProcess(pid: 108, bundleID: "com.apple.springboard")
         ]
         XCTAssertTrue(
             MediaPlaybackController.filterPausableMediaProcesses(activeProcesses, selfPID: 100).isEmpty
         )
 
-        let commandCount = OSAllocatedUnfairLock(initialState: 0)
+        let commands = OSAllocatedUnfairLock(initialState: [MediaPlaybackCommand]())
         let controller = MediaPlaybackController(
             activeOutputProcessesProvider: { activeProcesses },
-            sendPlayPauseCommand: { commandCount.withLock { $0 += 1 } },
+            sendMediaCommand: { command in
+                commands.withLock { $0.append(command) }
+            },
             pauseConfirmationTimeoutMilliseconds: 50,
             pausePollIntervalMilliseconds: 10,
             pauseSettleDelayMilliseconds: 10,
@@ -82,20 +85,45 @@ final class MediaPlaybackControllerTests: XCTestCase {
 
         let didPause = await controller.pauseIfPlaying()
         XCTAssertFalse(didPause)
-        XCTAssertEqual(commandCount.withLock { $0 }, 0)
+        XCTAssertEqual(commands.withLock { $0 }, [])
     }
 
-    func testClearsPauseOwnershipWhenTargetAppIgnoresPlayPause() async throws {
+    func testExcludesProcessesUsingMicrophoneSuchAsBrowserVoiceCalls() async throws {
+        let activeProcesses = [
+            ActiveAudioOutputProcess(pid: 601, bundleID: "com.google.Chrome.helper", isRunningInput: true)
+        ]
+        XCTAssertTrue(
+            MediaPlaybackController.filterPausableMediaProcesses(activeProcesses, selfPID: 100).isEmpty
+        )
+
+        let commands = OSAllocatedUnfairLock(initialState: [MediaPlaybackCommand]())
+        let controller = MediaPlaybackController(
+            activeOutputProcessesProvider: { activeProcesses },
+            sendMediaCommand: { command in
+                commands.withLock { $0.append(command) }
+            },
+            pauseConfirmationTimeoutMilliseconds: 50,
+            pausePollIntervalMilliseconds: 10,
+            pauseSettleDelayMilliseconds: 10,
+            selfPID: 100
+        )
+
+        let didPause = await controller.pauseIfPlaying()
+        XCTAssertFalse(didPause)
+        XCTAssertEqual(commands.withLock { $0 }, [])
+    }
+
+    func testResumesPlayerEvenWhenCoreAudioOutputStreamStaysAliveWhilePaused() async throws {
         let activeState = OSAllocatedUnfairLock(initialState: [
             ActiveAudioOutputProcess(pid: 601, bundleID: "com.google.Chrome.helper")
         ])
-        let commandCount = OSAllocatedUnfairLock(initialState: 0)
+        let commands = OSAllocatedUnfairLock(initialState: [MediaPlaybackCommand]())
 
         let controller = MediaPlaybackController(
             activeOutputProcessesProvider: { activeState.withLock { $0 } },
-            sendPlayPauseCommand: {
-                // Intentionally leave target running to simulate an unresponsive web player
-                commandCount.withLock { $0 += 1 }
+            sendMediaCommand: { command in
+                // Intentionally keep `isRunningOutput` active (silent keep-alive stream like Chrome/Spotify/AVAudioPlayer)
+                commands.withLock { $0.append(command) }
             },
             pauseConfirmationTimeoutMilliseconds: 40,
             pausePollIntervalMilliseconds: 10,
@@ -104,31 +132,26 @@ final class MediaPlaybackControllerTests: XCTestCase {
         )
 
         let didPause = await controller.pauseIfPlaying()
-        XCTAssertFalse(didPause, "pauseIfPlaying must report false when every target ignores Play/Pause")
-        XCTAssertEqual(commandCount.withLock { $0 }, 1)
+        XCTAssertTrue(didPause, "Keep-alive players must retain pause ownership after waiting out the fade window")
+        XCTAssertEqual(commands.withLock { $0 }, [.pause])
 
-        activeState.withLock { $0 = [] }
+        await controller.resumeIfPaused(afterDelayMilliseconds: 15)
+        try await Task.sleep(for: .milliseconds(50))
 
-        await controller.resumeIfPaused(afterDelayMilliseconds: 10)
-        try await Task.sleep(for: .milliseconds(40))
-
-        XCTAssertEqual(commandCount.withLock { $0 }, 1, "Must not send a second Play/Pause after pause had no effect")
+        XCTAssertEqual(commands.withLock { $0 }, [.pause, .play])
     }
 
-    func testDoesNotToggleIfUserManuallyResumedBeforeDictationEnded() async throws {
+    func testIdempotentPlayOnResumeEvenIfPlaybackAlreadyActive() async throws {
         let activeState = OSAllocatedUnfairLock(initialState: [
             ActiveAudioOutputProcess(pid: 701, bundleID: "com.spotify.client")
         ])
-        let commandCount = OSAllocatedUnfairLock(initialState: 0)
+        let commands = OSAllocatedUnfairLock(initialState: [MediaPlaybackCommand]())
 
         let controller = MediaPlaybackController(
             activeOutputProcessesProvider: { activeState.withLock { $0 } },
-            sendPlayPauseCommand: {
-                let count = commandCount.withLock { c -> Int in
-                    c += 1
-                    return c
-                }
-                if count == 1 {
+            sendMediaCommand: { command in
+                commands.withLock { $0.append(command) }
+                if command == .pause {
                     activeState.withLock { $0 = [] }
                 }
             },
@@ -141,31 +164,28 @@ final class MediaPlaybackControllerTests: XCTestCase {
         let didPause = await controller.pauseIfPlaying()
         XCTAssertTrue(didPause)
 
-        // User manually presses play on Spotify during dictation
+        // User manually presses play during dictation; explicit `.play` is idempotent and non-destructive.
         activeState.withLock { $0 = [ActiveAudioOutputProcess(pid: 701, bundleID: "com.spotify.client")] }
 
         await controller.resumeIfPaused(afterDelayMilliseconds: 10)
         try await Task.sleep(for: .milliseconds(40))
 
-        XCTAssertEqual(commandCount.withLock { $0 }, 1, "Must not send Play/Pause when playback is already active")
+        XCTAssertEqual(commands.withLock { $0 }, [.pause, .play])
     }
 
     func testRapidBackToBackRecordingsCancelPendingResumeWithoutDoubleToggling() async throws {
         let activeState = OSAllocatedUnfairLock(initialState: [
             ActiveAudioOutputProcess(pid: 801, bundleID: "com.apple.Music")
         ])
-        let commandCount = OSAllocatedUnfairLock(initialState: 0)
+        let commands = OSAllocatedUnfairLock(initialState: [MediaPlaybackCommand]())
 
         let controller = MediaPlaybackController(
             activeOutputProcessesProvider: { activeState.withLock { $0 } },
-            sendPlayPauseCommand: {
-                let count = commandCount.withLock { c -> Int in
-                    c += 1
-                    return c
-                }
-                if count == 1 {
+            sendMediaCommand: { command in
+                commands.withLock { $0.append(command) }
+                if command == .pause {
                     activeState.withLock { $0 = [] }
-                } else if count == 2 {
+                } else {
                     activeState.withLock { $0 = [ActiveAudioOutputProcess(pid: 801, bundleID: "com.apple.Music")] }
                 }
             },
@@ -185,25 +205,29 @@ final class MediaPlaybackControllerTests: XCTestCase {
         let secondPause = await controller.pauseIfPlaying()
         XCTAssertFalse(secondPause)
         try await Task.sleep(for: .milliseconds(90))
-        XCTAssertEqual(commandCount.withLock { $0 }, 1, "Pending resume from recording 1 must stay cancelled")
+        XCTAssertEqual(commands.withLock { $0 }, [.pause], "Pending resume from recording 1 must stay cancelled")
 
         // Recording 2 finishes and resumes once cleanly
         await controller.resumeIfPaused(afterDelayMilliseconds: 15)
         try await Task.sleep(for: .milliseconds(50))
-        XCTAssertEqual(commandCount.withLock { $0 }, 2)
+        XCTAssertEqual(commands.withLock { $0 }, [.pause, .play])
     }
 
     func testPauseIfPlayingWaitsUntilAudioOutputStopsAndSettlesBeforeReturning() async throws {
         let activeState = OSAllocatedUnfairLock(initialState: [
             ActiveAudioOutputProcess(pid: 901, bundleID: "com.apple.podcasts")
         ])
+        let commands = OSAllocatedUnfairLock(initialState: [MediaPlaybackCommand]())
 
         let controller = MediaPlaybackController(
             activeOutputProcessesProvider: { activeState.withLock { $0 } },
-            sendPlayPauseCommand: {
-                Task {
-                    try? await Task.sleep(for: .milliseconds(50))
-                    activeState.withLock { $0 = [] }
+            sendMediaCommand: { command in
+                commands.withLock { $0.append(command) }
+                if command == .pause {
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(50))
+                        activeState.withLock { $0 = [] }
+                    }
                 }
             },
             pauseConfirmationTimeoutMilliseconds: 300,
@@ -217,6 +241,7 @@ final class MediaPlaybackControllerTests: XCTestCase {
         let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
 
         XCTAssertTrue(didPause)
+        XCTAssertEqual(commands.withLock { $0 }, [.pause])
         XCTAssertTrue(activeState.withLock { $0 }.isEmpty)
         XCTAssertGreaterThanOrEqual(elapsed, 0.065)
         XCTAssertLessThan(elapsed, 0.25)
