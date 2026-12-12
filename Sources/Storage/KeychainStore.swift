@@ -1,22 +1,32 @@
 import Foundation
 import Security
 
-/// Secure macOS Keychain storage for `SecretKeyKind` API credentials.
+/// Secure Keychain storage for `SecretKeyKind` API credentials.
 final class KeychainStore: KeychainStoring, Sendable {
     private let service: String
+    private let accessGroup: String?
 
-    init(service: String = "com.shawn.voiceinput") {
+    init(service: String = "com.shawn.voiceinput", accessGroup: String? = nil) {
         self.service = service
+        self.accessGroup = accessGroup
+    }
+
+    private func baseQuery(for key: SecretKeyKind) -> [String: Any] {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: key.rawValue
+        ]
+        if let accessGroup, !accessGroup.isEmpty {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        return query
     }
 
     func read(key: SecretKeyKind) throws -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key.rawValue,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
+        var query = baseQuery(for: key)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
 
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
@@ -37,11 +47,7 @@ final class KeychainStore: KeychainStoring, Sendable {
 
     func save(_ value: String, for key: SecretKeyKind) throws {
         let data = Data(value.utf8)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key.rawValue
-        ]
+        let query = baseQuery(for: key)
 
         let attributesToUpdate: [String: Any] = [
             kSecValueData as String: data
@@ -68,11 +74,7 @@ final class KeychainStore: KeychainStoring, Sendable {
     }
 
     func delete(key: SecretKeyKind) throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key.rawValue
-        ]
+        let query = baseQuery(for: key)
 
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {

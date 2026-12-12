@@ -3,16 +3,15 @@ options:
   bundleIdPrefix: com.shawn
   deploymentTarget:
     macOS: "14.0"
+    iOS: "17.0"
   createIntermediateGroups: true
 
 settings:
   base:
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
-    MACOSX_DEPLOYMENT_TARGET: "14.0"
     CODE_SIGN_STYLE: Automatic
     CODE_SIGN_IDENTITY: "Apple Development"
-    ENABLE_HARDENED_RUNTIME: YES
 
 targets:
   VoiceInput:
@@ -57,5 +56,87 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.shawn.voiceinput.tests
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/VoiceInput.app/Contents/MacOS/VoiceInput"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        GENERATE_INFOPLIST_FILE: YES
+
+  VoiceInputiOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/Shared
+      - path: Sources/IO/WAVEncoder.swift
+      - path: Sources/Network/VoiceGatewayClient.swift
+      - path: Sources/Network/RealtimeTranscriptionClient.swift
+      - path: Sources/Network/LLMRewriteClient.swift
+      - path: Sources/Storage
+        excludes:
+          - "**/.gitkeep"
+      - path: Sources/UI/DesignTokens.swift
+      - path: Sources/iOS/Shared
+      - path: Sources/iOS/IO
+      - path: Sources/iOS/App
+      - path: Sources/iOS/UI
+      - path: Resources/iOS/Assets.xcassets
+    dependencies:
+      - target: VoiceInputKeyboard
+        embed: true
+      - target: VoiceInputWidgets
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.shawn.voiceinput.ios
+        INFOPLIST_FILE: Resources/iOS/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Resources/iOS/VoiceInputiOS.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+
+  VoiceInputKeyboard:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Sources/Shared/Models.swift
+      - path: Sources/Shared/ServiceProtocols.swift
+      - path: Sources/Storage/SettingsStore.swift
+      - path: Sources/UI/DesignTokens.swift
+      - path: Sources/iOS/Shared
+      - path: Sources/iOS/Keyboard
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.shawn.voiceinput.ios.keyboard
+        INFOPLIST_FILE: Resources/iOS/KeyboardInfo.plist
+        CODE_SIGN_ENTITLEMENTS: Resources/iOS/VoiceInputKeyboard.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+        OTHER_SWIFT_FLAGS: "-DVOICEINPUT_EXTENSION"
+
+  VoiceInputWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Sources/UI/DesignTokens.swift
+      - path: Sources/iOS/Shared
+      - path: Sources/iOS/App/VoiceInputIntents.swift
+      - path: Sources/iOS/Widgets
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.shawn.voiceinput.ios.widgets
+        INFOPLIST_FILE: Resources/iOS/WidgetsInfo.plist
+        CODE_SIGN_ENTITLEMENTS: Resources/iOS/VoiceInputWidgets.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+        OTHER_SWIFT_FLAGS: "-DVOICEINPUT_EXTENSION"
+
+  VoiceInputiOSTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/VoiceInputiOSTests
+    dependencies:
+      - target: VoiceInputiOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.shawn.voiceinput.ios.tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/VoiceInputiOS.app/VoiceInputiOS"
         BUNDLE_LOADER: "$(TEST_HOST)"
         GENERATE_INFOPLIST_FILE: YES

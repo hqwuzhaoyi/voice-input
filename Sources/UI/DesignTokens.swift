@@ -1,4 +1,9 @@
 import SwiftUI
+#if canImport(AppKit)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
 
 /// Visual tokens and reusable micro-interaction primitives for `VoiceInput`.
 /// Follows Impeccable ("Operate" mode) restraint: native SF Pro, tabular numerals,
@@ -94,8 +99,12 @@ struct CopyFeedbackButton: View {
 
     var body: some View {
         Button {
+            #if canImport(AppKit)
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(textToCopy, forType: .string)
+            #elseif canImport(UIKit)
+            UIPasteboard.general.string = textToCopy
+            #endif
             withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
                 copied = true
             }
@@ -137,5 +146,110 @@ struct CopyFeedbackButton: View {
         .onDisappear {
             resetTask?.cancel()
         }
+    }
+}
+
+// MARK: - Shared HUD Motion Primitives
+
+/// 9-band spring audio level equalizer shared across macOS HUD, iOS Dictation view, and iOS Keyboard.
+struct VoiceWaveformBarsView: View {
+    let levels: [Float]
+    var barWidth: CGFloat = 2.5
+    var spacing: CGFloat = 3
+    var minHeight: CGFloat = 4
+    var maxBarDelta: CGFloat = 16
+
+    var body: some View {
+        HStack(alignment: .center, spacing: spacing) {
+            ForEach(0..<9, id: \.self) { index in
+                let raw = index < levels.count ? CGFloat(levels[index]) : 0
+                let clamped = min(max(raw, 0), 1)
+                let height = minHeight + clamped * maxBarDelta
+                RoundedRectangle(cornerRadius: barWidth / 2, style: .continuous)
+                    .fill(Color.white.opacity(0.45 + clamped * 0.5))
+                    .frame(width: barWidth, height: height)
+                    .animation(.spring(response: 0.14, dampingFraction: 0.72), value: clamped)
+            }
+        }
+        .frame(height: minHeight + maxBarDelta + 2)
+    }
+}
+
+/// Pulsing 7pt recording/connection indicator dot matching the macOS floating HUD.
+struct VoicePulseDot: View {
+    let color: Color
+    var size: CGFloat = 7
+    @State private var pulse = false
+
+    var body: some View {
+        Circle()
+            .fill(color)
+            .frame(width: size, height: size)
+            .opacity(pulse ? 0.48 : 1.0)
+            .onAppear {
+                withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) {
+                    pulse = true
+                }
+            }
+    }
+}
+
+/// Compact `#111214` obsidian capsule displayed while transcribing or LLM-polishing.
+struct VoiceHUDProcessingPill: View {
+    let isPolishing: Bool
+
+    var body: some View {
+        HStack(spacing: 7) {
+            ProgressView()
+                .controlSize(.small)
+                .tint(.white)
+
+            if isPolishing {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.84))
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            Capsule(style: .circular)
+                .fill(VoiceInputTheme.hudSurface)
+        )
+        .overlay(
+            Capsule(style: .circular)
+                .strokeBorder(VoiceInputTheme.hudRim, lineWidth: 1)
+        )
+    }
+}
+
+/// Compact `#111214` emerald checkmark capsule shown briefly after insertion or completion.
+struct VoiceHUDSuccessPill: View {
+    var autoReturned: Bool = false
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "checkmark")
+                .font(.system(size: 13, weight: .bold))
+            if autoReturned {
+                Image(systemName: "return")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+        }
+        .foregroundStyle(VoiceInputTheme.emerald)
+        .padding(.horizontal, autoReturned ? 13 : 15)
+        .padding(.vertical, 10)
+        .background(
+            Capsule(style: .circular)
+                .fill(VoiceInputTheme.hudSurface)
+        )
+        .overlay(
+            Capsule(style: .circular)
+                .fill(VoiceInputTheme.emerald.opacity(0.14))
+        )
+        .overlay(
+            Capsule(style: .circular)
+                .strokeBorder(VoiceInputTheme.emerald.opacity(0.38), lineWidth: 1)
+        )
     }
 }

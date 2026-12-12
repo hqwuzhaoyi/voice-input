@@ -7,7 +7,8 @@ on:
     branches: [main]
 
 jobs:
-  test:
+  macos:
+    name: macOS Tests
     runs-on: macos-15
     steps:
       - name: Checkout
@@ -19,11 +20,34 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
 
-      - name: Run unit tests
+      - name: Run macOS unit tests
         run: |
           xcodebuild \
             -project VoiceInput.xcodeproj \
             -scheme VoiceInput \
             -destination 'platform=macOS' \
+            test \
+            CODE_SIGNING_ALLOWED=NO
+
+  ios:
+    name: iOS Simulator Tests
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Run iOS unit tests & compile extensions
+        run: |
+          SIM_ID=$(xcrun simctl list devices available iPhone -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; print(next(x['udid'] for r in d.values() for x in r if x.get('isAvailable')))")
+          xcodebuild \
+            -project VoiceInput.xcodeproj \
+            -scheme VoiceInputiOS \
+            -destination "platform=iOS Simulator,id=${SIM_ID}" \
             test \
             CODE_SIGNING_ALLOWED=NO

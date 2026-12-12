@@ -175,6 +175,7 @@ struct AppSettings: Codable, Equatable, Sendable {
     var hudPosition: HUDPosition
     var launchAtLogin: Bool
     var autoCheckForUpdates: Bool
+    var autoReturnAfterInsert: Bool
 
     // LLM Rewrite
     var enableLLMRewrite: Bool
@@ -216,6 +217,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         hudPosition: HUDPosition = .bottomCenter,
         launchAtLogin: Bool = false,
         autoCheckForUpdates: Bool = true,
+        autoReturnAfterInsert: Bool = true,
         enableLLMRewrite: Bool = false,
         llmBaseURL: String = "https://api.openai.com/v1",
         llmModel: String = "gpt-4o-mini",
@@ -250,6 +252,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.hudPosition = hudPosition
         self.launchAtLogin = launchAtLogin
         self.autoCheckForUpdates = autoCheckForUpdates
+        self.autoReturnAfterInsert = autoReturnAfterInsert
         self.enableLLMRewrite = enableLLMRewrite
         self.llmBaseURL = llmBaseURL
         self.llmModel = llmModel
@@ -291,6 +294,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.hudPosition = try container.decodeIfPresent(HUDPosition.self, forKey: .hudPosition) ?? defaults.hudPosition
         self.launchAtLogin = try container.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? defaults.launchAtLogin
         self.autoCheckForUpdates = try container.decodeIfPresent(Bool.self, forKey: .autoCheckForUpdates) ?? defaults.autoCheckForUpdates
+        self.autoReturnAfterInsert = try container.decodeIfPresent(Bool.self, forKey: .autoReturnAfterInsert) ?? defaults.autoReturnAfterInsert
 
         self.enableLLMRewrite = try container.decodeIfPresent(Bool.self, forKey: .enableLLMRewrite) ?? defaults.enableLLMRewrite
         self.llmBaseURL = try container.decodeIfPresent(String.self, forKey: .llmBaseURL) ?? defaults.llmBaseURL
