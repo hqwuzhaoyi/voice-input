@@ -1,10 +1,12 @@
 import Accelerate
 @preconcurrency import AVFoundation
 import Foundation
+import OSLog
 
 /// iOS microphone capture service built on `AVAudioSession` + `AVAudioEngine`.
 /// Emits ~30 Hz normalized 9-bar level frames and 24 kHz mono PCM16 chunks, returning a 16 kHz WAV on stop.
 final class IOSAudioRecordingService: AudioRecordingServicing, @unchecked Sendable {
+    private static let logger = Logger(subsystem: "com.shawn.voiceinput.ios", category: "audio")
     private static let maxPCM16kBytes = 24 * 1024 * 1024
     private static let chunkBytes24k = 4_800 // ~100 ms at 24 kHz mono Int16 (48,000 B/s)
     private static let levelEmitInterval: TimeInterval = 1.0 / 30.0
@@ -13,22 +15,62 @@ final class IOSAudioRecordingService: AudioRecordingServicing, @unchecked Sendab
     private let lock = NSLock()
     private var levelContinuations: [UUID: AsyncStream<AudioLevelFrame>.Continuation] = [:]
     private var chunkContinuations: [UUID: AsyncStream<AudioPCMChunk>.Continuation] = [:]
-    private var activeSession: IOSCaptureSession?
-    private var keepAlivePlayer: AVAudioPlayer?
+    private var warmSession: IOSCaptureSession?
+    private var warmStandbyEnabled = false
+    private var isCapturing = false
+    private var _onBackgroundSessionInvalidated: (@Sendable () -> Void)?
+    nonisolated(unsafe) private var interruptionObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var mediaResetObserver: NSObjectProtocol?
 
-    init() {}
+    var onBackgroundSessionInvalidated: (@Sendable () -> Void)? {
+        get { lock.withLock { _onBackgroundSessionInvalidated } }
+        set { lock.withLock { _onBackgroundSessionInvalidated = newValue } }
+    }
+
+    var isBackgroundSessionRunning: Bool {
+        let (session, standby) = lock.withLock { (warmSession, warmStandbyEnabled) }
+        guard standby, let session else { return false }
+        return session.isEngineRunning
+    }
+
+    init() {
+        let session = AVAudioSession.sharedInstance()
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: session,
+            queue: nil
+        ) { [weak self] notification in
+            let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let rawOptions = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
+            self?.handleAudioSessionInterruption(rawType: rawType, rawOptions: rawOptions)
+        }
+        mediaResetObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: session,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleMediaServicesReset()
+        }
+    }
 
     deinit {
+        if let interruptionObserver {
+            NotificationCenter.default.removeObserver(interruptionObserver)
+        }
+        if let mediaResetObserver {
+            NotificationCenter.default.removeObserver(mediaResetObserver)
+        }
+
         let session: IOSCaptureSession?
-        let player: AVAudioPlayer?
         let levelValues: [AsyncStream<AudioLevelFrame>.Continuation]
         let chunkValues: [AsyncStream<AudioPCMChunk>.Continuation]
 
         lock.lock()
-        session = activeSession
-        activeSession = nil
-        player = keepAlivePlayer
-        keepAlivePlayer = nil
+        session = warmSession
+        warmSession = nil
+        warmStandbyEnabled = false
+        isCapturing = false
+        _onBackgroundSessionInvalidated = nil
         levelValues = Array(levelContinuations.values)
         chunkValues = Array(chunkContinuations.values)
         levelContinuations.removeAll()
@@ -36,7 +78,6 @@ final class IOSAudioRecordingService: AudioRecordingServicing, @unchecked Sendab
         lock.unlock()
 
         session?.stopAndReset(discardBuffers: true)
-        player?.stop()
         for continuation in levelValues {
             continuation.finish()
         }
@@ -106,55 +147,82 @@ final class IOSAudioRecordingService: AudioRecordingServicing, @unchecked Sendab
         AVAudioApplication.shared.recordPermission == .granted
     }
 
-    /// Starts a silent low-power `AVAudioSession` keep-alive loop so the iOS host app remains awake
-    /// in the background when triggered by `VoiceInputKeyboard`.
+    /// Starts a warm standby `AVAudioEngine` input session so the iOS host app stays awake
+    /// in the background and can start capturing immediately when triggered by `VoiceInputKeyboard`.
     func prepareBackgroundSession() async throws {
         guard await Self.requestMicrophonePermission() else {
             throw VoiceInputError.microphonePermissionDenied
         }
         try Self.configureAudioSession()
 
-        if existingKeepAlivePlaying() {
-            return
+        let existing = lock.withLock { () -> IOSCaptureSession? in
+            warmStandbyEnabled = true
+            return warmSession
         }
 
-        let silentPCM = Data(count: 16_000 * MemoryLayout<Int16>.size)
-        let silentWAV = WAVEncoder.encodePCM16(pcmData: silentPCM, sampleRate: 16_000, channels: 1)
-        let player = try AVAudioPlayer(data: silentWAV)
-        player.numberOfLoops = -1
-        player.volume = 0.0001
-        player.prepareToPlay()
-        guard player.play() else {
-            throw VoiceInputError.audioEngineFailure("无法启动后台语音会话。")
+        if let existing {
+            if existing.isEngineRunning {
+                Self.logger.notice("prepareBackgroundSession reused already-running warm standby engine")
+                return
+            }
+            do {
+                try existing.restartEngine()
+                Self.logger.notice("prepareBackgroundSession restarted stopped warm standby engine")
+                return
+            } catch {
+                Self.logger.error("prepareBackgroundSession failed to restart warm engine: \(error.localizedDescription)")
+                let removed = lock.withLock { () -> Bool in
+                    if warmSession === existing {
+                        warmSession = nil
+                        return true
+                    }
+                    return false
+                }
+                if removed {
+                    existing.stopAndReset(discardBuffers: true)
+                }
+            }
         }
 
-        replaceKeepAlivePlayer(player)
+        let session = try makeCaptureSession()
+        let previous = lock.withLock { () -> IOSCaptureSession? in
+            let old = warmSession
+            warmSession = session
+            return old
+        }
+        previous?.stopAndReset(discardBuffers: true)
+
+        do {
+            try session.start()
+            Self.logger.notice("prepareBackgroundSession started fresh warm standby engine")
+        } catch {
+            Self.logger.error("prepareBackgroundSession failed to start engine: \(error.localizedDescription)")
+            lock.withLock {
+                if warmSession === session {
+                    warmSession = nil
+                    warmStandbyEnabled = false
+                }
+            }
+            session.stopAndReset(discardBuffers: true)
+            throw error
+        }
     }
 
     func endBackgroundSession() async {
-        let (player, hasActiveCapture) = takeKeepAlivePlayer()
-        player?.stop()
-        if !hasActiveCapture {
+        let (sessionToStop, shouldDeactivate) = lock.withLock { () -> (IOSCaptureSession?, Bool) in
+            warmStandbyEnabled = false
+            guard !isCapturing else {
+                return (nil, false)
+            }
+            let session = warmSession
+            warmSession = nil
+            return (session, true)
+        }
+
+        Self.logger.notice("endBackgroundSession stoppingWarm=\(sessionToStop != nil) deactivateAudioSession=\(shouldDeactivate)")
+        sessionToStop?.stopAndReset(discardBuffers: true)
+        if shouldDeactivate {
             try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
-        }
-    }
-
-    private func existingKeepAlivePlaying() -> Bool {
-        lock.withLock { keepAlivePlayer?.isPlaying == true }
-    }
-
-    private func replaceKeepAlivePlayer(_ player: AVAudioPlayer) {
-        lock.withLock {
-            keepAlivePlayer?.stop()
-            keepAlivePlayer = player
-        }
-    }
-
-    private func takeKeepAlivePlayer() -> (AVAudioPlayer?, Bool) {
-        lock.withLock {
-            let player = keepAlivePlayer
-            keepAlivePlayer = nil
-            return (player, activeSession != nil)
         }
     }
 
@@ -162,41 +230,110 @@ final class IOSAudioRecordingService: AudioRecordingServicing, @unchecked Sendab
         guard await Self.requestMicrophonePermission() else {
             throw VoiceInputError.microphonePermissionDenied
         }
+
+        let currentRouteInputUID = AVAudioSession.sharedInstance().currentRoute.inputs.first?.uid
+        let requestedPreferredSwitch = deviceUID.map { !$0.isEmpty && $0 != currentRouteInputUID } ?? false
+
+        if !requestedPreferredSwitch, let existingWarm = lock.withLock({ warmSession }) {
+            if existingWarm.isEngineRunning {
+                Self.logger.notice("startRecording reusing running warm standby engine")
+                lock.withLock {
+                    isCapturing = true
+                }
+                existingWarm.beginCapture()
+                return
+            }
+
+            do {
+                Self.logger.notice("startRecording reactivating warm standby session without setCategory")
+                try AVAudioSession.sharedInstance().setActive(true)
+                try existingWarm.restartEngine()
+                lock.withLock {
+                    isCapturing = true
+                }
+                existingWarm.beginCapture()
+                return
+            } catch {
+                Self.logger.error("startRecording failed to reuse warm standby engine: \(error.localizedDescription)")
+                let removed = lock.withLock { () -> Bool in
+                    isCapturing = false
+                    if warmSession === existingWarm {
+                        warmSession = nil
+                        return true
+                    }
+                    return false
+                }
+                if removed {
+                    existingWarm.stopAndReset(discardBuffers: true)
+                }
+            }
+        }
+
+        Self.logger.notice("startRecording creating cold capture session switchPreferred=\(requestedPreferredSwitch)")
         try Self.configureAudioSession(preferredInputUID: deviceUID)
 
-        let previousSession = takeActiveSession()
+        let previousSession = takeWarmSession()
         previousSession?.stopAndReset(discardBuffers: true)
 
-        let session = try IOSCaptureSession(
-            onLevelFrame: { [weak self] frame in
-                self?.broadcastLevelFrame(frame)
-            },
-            onPCMChunk: { [weak self] chunk in
-                self?.broadcastPCMChunk(chunk)
-            }
-        )
-        setActiveSession(session)
+        let session = try makeCaptureSession()
+        lock.withLock {
+            warmSession = session
+            isCapturing = true
+        }
+        session.beginCapture()
 
         do {
             try session.start()
         } catch {
-            clearActiveSessionIfMatching(session)
+            lock.withLock {
+                isCapturing = false
+                if warmSession === session {
+                    warmSession = nil
+                    warmStandbyEnabled = false
+                }
+            }
             session.stopAndReset(discardBuffers: true)
             throw error
         }
     }
 
     func stopRecording() async throws -> RecordingResult {
-        guard let session = takeActiveSession() else {
+        enum StopDisposition {
+            case keepWarm(IOSCaptureSession)
+            case teardown(IOSCaptureSession)
+        }
+
+        let disposition: StopDisposition? = lock.withLock {
+            guard isCapturing, let session = warmSession else {
+                return nil
+            }
+            isCapturing = false
+            if warmStandbyEnabled {
+                return .keepWarm(session)
+            } else {
+                warmSession = nil
+                return .teardown(session)
+            }
+        }
+
+        guard let disposition else {
             throw VoiceInputError.emptyAudioData
         }
 
-        let captured = session.stopAndFlush()
+        let captured: IOSCaptureSession.StopResult
+        switch disposition {
+        case .keepWarm(let session):
+            captured = session.endCaptureAndFlush()
+            Self.logger.notice("stopRecording flushed while keeping warm standby engine elapsed=\(captured.elapsedDuration)")
+        case .teardown(let session):
+            captured = session.stopAndFlush()
+            try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+            Self.logger.notice("stopRecording tore down engine elapsed=\(captured.elapsedDuration)")
+        }
+
         if let remaining24k = captured.remaining24kChunk {
             broadcastPCMChunk(remaining24k)
         }
-
-        deactivateSessionIfIdle()
 
         guard captured.elapsedDuration >= Self.minimumRecordingDuration else {
             throw VoiceInputError.recordingTooShort
@@ -220,20 +357,104 @@ final class IOSAudioRecordingService: AudioRecordingServicing, @unchecked Sendab
     }
 
     func cancelRecording() async {
-        let session = takeActiveSession()
-        session?.stopAndReset(discardBuffers: true)
-        deactivateSessionIfIdle()
+        enum CancelDisposition {
+            case keepWarm(IOSCaptureSession)
+            case teardown(IOSCaptureSession)
+        }
+
+        let disposition: CancelDisposition? = lock.withLock {
+            guard let session = warmSession else {
+                isCapturing = false
+                return nil
+            }
+            isCapturing = false
+            if warmStandbyEnabled {
+                return .keepWarm(session)
+            } else {
+                warmSession = nil
+                return .teardown(session)
+            }
+        }
+
+        switch disposition {
+        case .keepWarm(let session):
+            session.cancelCapture()
+            Self.logger.notice("cancelRecording kept warm standby engine running")
+        case .teardown(let session):
+            session.stopAndReset(discardBuffers: true)
+            try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+            Self.logger.notice("cancelRecording tore down engine")
+        case nil:
+            break
+        }
     }
 
     // MARK: - Helpers
 
-    private func deactivateSessionIfIdle() {
-        let keepAliveRunning: Bool
-        lock.lock()
-        keepAliveRunning = keepAlivePlayer?.isPlaying == true
-        lock.unlock()
-        if !keepAliveRunning {
-            try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+    private func makeCaptureSession() throws -> IOSCaptureSession {
+        try IOSCaptureSession(
+            onLevelFrame: { [weak self] frame in
+                self?.broadcastLevelFrame(frame)
+            },
+            onPCMChunk: { [weak self] chunk in
+                self?.broadcastPCMChunk(chunk)
+            }
+        )
+    }
+
+    private func handleAudioSessionInterruption(rawType: UInt?, rawOptions: UInt?) {
+        guard let rawType, let type = AVAudioSession.InterruptionType(rawValue: rawType) else {
+            return
+        }
+
+        switch type {
+        case .began:
+            Self.logger.warning("AVAudioSession interruption began")
+        case .ended:
+            let options = rawOptions.map { AVAudioSession.InterruptionOptions(rawValue: $0) } ?? []
+            let (session, standby) = lock.withLock { (warmSession, warmStandbyEnabled) }
+            Self.logger.notice("AVAudioSession interruption ended shouldResume=\(options.contains(.shouldResume)) standby=\(standby)")
+            guard standby else { return }
+
+            if options.contains(.shouldResume), let session {
+                do {
+                    try AVAudioSession.sharedInstance().setActive(true)
+                    try session.restartEngine()
+                    Self.logger.notice("Resumed warm standby engine after interruption")
+                    return
+                } catch {
+                    Self.logger.error("Failed to resume warm standby engine after interruption: \(error.localizedDescription)")
+                }
+            }
+
+            let sessionToStop: IOSCaptureSession? = lock.withLock {
+                warmStandbyEnabled = false
+                isCapturing = false
+                let current = warmSession
+                warmSession = nil
+                return current
+            }
+            let handler = lock.withLock { _onBackgroundSessionInvalidated }
+            sessionToStop?.stopAndReset(discardBuffers: true)
+            handler?()
+        @unknown default:
+            break
+        }
+    }
+
+    private func handleMediaServicesReset() {
+        let (sessionToStop, handler, hadWarm) = lock.withLock { () -> (IOSCaptureSession?, (@Sendable () -> Void)?, Bool) in
+            let hadStandbyOrSession = warmStandbyEnabled || warmSession != nil
+            warmStandbyEnabled = false
+            isCapturing = false
+            let current = warmSession
+            warmSession = nil
+            return (current, _onBackgroundSessionInvalidated, hadStandbyOrSession)
+        }
+        Self.logger.error("AVAudioSession mediaServicesWereReset hadWarm=\(hadWarm)")
+        sessionToStop?.stopAndReset(discardBuffers: true)
+        if hadWarm {
+            handler?()
         }
     }
 
@@ -256,26 +477,12 @@ final class IOSAudioRecordingService: AudioRecordingServicing, @unchecked Sendab
         }
     }
 
-    private func setActiveSession(_ session: IOSCaptureSession) {
+    private func takeWarmSession() -> IOSCaptureSession? {
         lock.lock()
-        activeSession = session
-        lock.unlock()
-    }
-
-    private func takeActiveSession() -> IOSCaptureSession? {
-        lock.lock()
-        let session = activeSession
-        activeSession = nil
+        let session = warmSession
+        warmSession = nil
         lock.unlock()
         return session
-    }
-
-    private func clearActiveSessionIfMatching(_ session: IOSCaptureSession) {
-        lock.lock()
-        if activeSession === session {
-            activeSession = nil
-        }
-        lock.unlock()
     }
 
     private func removeLevelContinuation(id: UUID) {
@@ -343,11 +550,16 @@ private final class IOSCaptureSession: @unchecked Sendable {
     private let onPCMChunk: @Sendable (AudioPCMChunk) -> Void
 
     private var isStopped = false
+    private var isCapturing = false
     private var tapInstalled = false
     private var startedUptime: TimeInterval = 0
     private var lastLevelEmittedUptime: TimeInterval = 0
     private var pending24kData = Data()
     private var pcm16kData = Data()
+
+    var isEngineRunning: Bool {
+        engine.isRunning
+    }
 
     init(
         onLevelFrame: @escaping @Sendable (AudioLevelFrame) -> Void,
@@ -396,8 +608,6 @@ private final class IOSCaptureSession: @unchecked Sendable {
     func start() throws {
         let tapFrames = AVAudioFrameCount(max(512, Int(inputFormat.sampleRate * 0.032)))
         stateLock.lock()
-        startedUptime = ProcessInfo.processInfo.systemUptime
-        lastLevelEmittedUptime = 0
         isStopped = false
         tapInstalled = true
         stateLock.unlock()
@@ -415,16 +625,76 @@ private final class IOSCaptureSession: @unchecked Sendable {
         }
     }
 
+    func restartEngine() throws {
+        stateLock.lock()
+        let stopped = isStopped
+        stateLock.unlock()
+        guard !stopped else {
+            throw VoiceInputError.audioEngineFailure("音频捕获会话已停止。")
+        }
+        if !engine.isRunning {
+            engine.prepare()
+            do {
+                try engine.start()
+            } catch {
+                throw VoiceInputError.audioEngineFailure(error.localizedDescription)
+            }
+        }
+    }
+
+    func beginCapture() {
+        stateLock.lock()
+        startedUptime = ProcessInfo.processInfo.systemUptime
+        lastLevelEmittedUptime = 0
+        pending24kData.removeAll(keepingCapacity: false)
+        pcm16kData.removeAll(keepingCapacity: false)
+        spectrumAnalyzer.reset()
+        isCapturing = true
+        stateLock.unlock()
+    }
+
+    func endCaptureAndFlush() -> StopResult {
+        stateLock.lock()
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = startedUptime > 0 ? max(0, now - startedUptime) : 0
+        isCapturing = false
+        startedUptime = 0
+        lastLevelEmittedUptime = 0
+        let remaining24k = pending24kData.isEmpty ? nil : AudioPCMChunk(pcm16Data: pending24kData, sampleRate: 24_000)
+        pending24kData.removeAll(keepingCapacity: false)
+        let result16k = pcm16kData
+        pcm16kData.removeAll(keepingCapacity: false)
+        spectrumAnalyzer.reset()
+        stateLock.unlock()
+
+        return StopResult(pcm16kData: result16k, remaining24kChunk: remaining24k, elapsedDuration: elapsed)
+    }
+
+    func cancelCapture() {
+        stateLock.lock()
+        isCapturing = false
+        startedUptime = 0
+        lastLevelEmittedUptime = 0
+        pending24kData.removeAll(keepingCapacity: false)
+        pcm16kData.removeAll(keepingCapacity: false)
+        spectrumAnalyzer.reset()
+        stateLock.unlock()
+    }
+
     func stopAndFlush() -> StopResult {
         removeTapAndResetEngine()
 
         stateLock.lock()
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = startedUptime > 0 ? max(0, now - startedUptime) : 0
+        isCapturing = false
+        startedUptime = 0
+        lastLevelEmittedUptime = 0
         let remaining24k = pending24kData.isEmpty ? nil : AudioPCMChunk(pcm16Data: pending24kData, sampleRate: 24_000)
         pending24kData.removeAll(keepingCapacity: false)
         let result16k = pcm16kData
         pcm16kData.removeAll(keepingCapacity: false)
+        spectrumAnalyzer.reset()
         stateLock.unlock()
 
         return StopResult(pcm16kData: result16k, remaining24kChunk: remaining24k, elapsedDuration: elapsed)
@@ -434,8 +704,12 @@ private final class IOSCaptureSession: @unchecked Sendable {
         removeTapAndResetEngine()
         if discardBuffers {
             stateLock.lock()
+            isCapturing = false
+            startedUptime = 0
+            lastLevelEmittedUptime = 0
             pending24kData.removeAll(keepingCapacity: false)
             pcm16kData.removeAll(keepingCapacity: false)
+            spectrumAnalyzer.reset()
             stateLock.unlock()
         }
     }
@@ -445,6 +719,7 @@ private final class IOSCaptureSession: @unchecked Sendable {
         stateLock.lock()
         shouldTeardown = !isStopped
         isStopped = true
+        isCapturing = false
         let hadTap = tapInstalled
         tapInstalled = false
         stateLock.unlock()
@@ -464,7 +739,7 @@ private final class IOSCaptureSession: @unchecked Sendable {
         var levelFrameToEmit: AudioLevelFrame?
 
         stateLock.lock()
-        guard !isStopped else {
+        guard !isStopped, isCapturing else {
             stateLock.unlock()
             return
         }
@@ -571,6 +846,11 @@ final class IOSSpectrumAnalyzer {
         if let fftSetup {
             vDSP_destroy_fftsetup(fftSetup)
         }
+    }
+
+    func reset() {
+        smoothedRMS = 0
+        smoothedBands = [Float](repeating: 0, count: Self.bandCount)
     }
 
     func analyze(buffer: AVAudioPCMBuffer, duration: TimeInterval) -> AudioLevelFrame {

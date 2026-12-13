@@ -124,6 +124,8 @@ enum SharedDictationIPC {
         static let stopRecord = "com.shawn.voiceinput.cmd.stopRecord"
         static let cancelRecord = "com.shawn.voiceinput.cmd.cancelRecord"
         static let endSession = "com.shawn.voiceinput.cmd.endSession"
+        static let ping = "com.shawn.voiceinput.cmd.ping"
+        static let settingsChanged = "com.shawn.voiceinput.cmd.settingsChanged"
     }
 
     enum Event {

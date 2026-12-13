@@ -284,6 +284,194 @@ final class IOSCoreTests: XCTestCase {
         XCTAssertEqual(loadedError.lastError, "录音过短，请再试一次")
     }
 
+    @MainActor
+    func testIOSVoiceCoordinatorPingUpdatesIPCTimestampAndPreservesSessionState() async {
+        let audio = GatedStartIOSAudioService()
+        let coordinator = IOSVoiceCoordinator(
+            audioService: audio,
+            gatewayClient: MockIOSGatewayClient(result: STTResult(text: "ok", provider: "test", latencyMs: 10)),
+            realtimeClient: MockIOSRealtimeClient(session: MockIOSRealtimeSession(events: [], committedText: "")),
+            llmClient: MockIOSLLMClient(rewritten: ""),
+            keychain: InMemoryIOSKeychain(),
+            settingsStore: InMemoryIOSSettingsStore(initial: AppSettings(transcriptionMode: .batchHTTP, enableLLMRewrite: false)),
+            historyStore: InMemoryIOSHistoryStore(),
+            ipcDefaults: testDefaults,
+            enableSystemSideEffects: false
+        )
+        coordinator.isBackgroundSessionActive = true
+
+        let staleDate = Date(timeIntervalSince1970: 1_700_000_000)
+        SharedDictationIPC.saveSnapshot(
+            DictationIPCSnapshot(phase: .idle, sessionActive: true, updatedAt: staleDate),
+            to: testDefaults
+        )
+
+        await coordinator.handleHostPing()
+
+        let refreshed = SharedDictationIPC.loadSnapshot(from: testDefaults)
+        XCTAssertEqual(refreshed.phase, .idle)
+        XCTAssertTrue(refreshed.sessionActive)
+        XCTAssertGreaterThan(refreshed.updatedAt, staleDate)
+
+        // When backed by an actual IOSAudioRecordingService whose engine is not running,
+        // handleHostPing reconciles stale sessionActive back to false.
+        let realAudio = IOSAudioRecordingService()
+        let reconciledCoordinator = IOSVoiceCoordinator(
+            audioService: realAudio,
+            backgroundAudioController: realAudio,
+            gatewayClient: MockIOSGatewayClient(result: STTResult(text: "ok", provider: "test", latencyMs: 10)),
+            realtimeClient: MockIOSRealtimeClient(session: MockIOSRealtimeSession(events: [], committedText: "")),
+            llmClient: MockIOSLLMClient(rewritten: ""),
+            keychain: InMemoryIOSKeychain(),
+            settingsStore: InMemoryIOSSettingsStore(initial: AppSettings(transcriptionMode: .batchHTTP, enableLLMRewrite: false)),
+            historyStore: InMemoryIOSHistoryStore(),
+            ipcDefaults: testDefaults,
+            enableSystemSideEffects: false
+        )
+        reconciledCoordinator.isBackgroundSessionActive = true
+
+        await reconciledCoordinator.handleHostPing()
+
+        XCTAssertFalse(reconciledCoordinator.isBackgroundSessionActive)
+        XCTAssertFalse(SharedDictationIPC.loadSnapshot(from: testDefaults).sessionActive)
+    }
+
+    func testIOSSpectrumAnalyzerResetClearsSmoothedState() throws {
+        let sampleRate = 48_000.0
+        let analyzer = IOSSpectrumAnalyzer(sampleRate: sampleRate)
+        let activeBuffer = try makeSinePCMBuffer(frequencyHz: 800, sampleRate: sampleRate, frameCount: 512, amplitude: 0.1)
+        let activeFrame = analyzer.analyze(buffer: activeBuffer, duration: 0.25)
+        XCTAssertGreaterThan(activeFrame.rms, 0.2)
+        XCTAssertGreaterThan(activeFrame.bands.max() ?? 0, 0.2)
+
+        analyzer.reset()
+
+        let silentBuffer = try makeSinePCMBuffer(frequencyHz: 800, sampleRate: sampleRate, frameCount: 512, amplitude: 0)
+        let resetFrame = analyzer.analyze(buffer: silentBuffer, duration: 0.0)
+        XCTAssertEqual(resetFrame.rms, 0, accuracy: 0.0001)
+        XCTAssertTrue(resetFrame.bands.allSatisfy { $0 == 0 })
+    }
+
+    func testKeyboardDraftBufferInsertDeleteAndHorizontalCursor() {
+        var buffer = KeyboardDraftBuffer()
+        XCTAssertTrue(buffer.isEmpty)
+
+        buffer.insert("今天测试语音")
+        XCTAssertEqual(buffer.characterCount, 6)
+        XCTAssertEqual(buffer.textBeforeCursor, "今天测试语音")
+        XCTAssertEqual(buffer.textAfterCursor, "")
+
+        XCTAssertTrue(buffer.moveHorizontal(by: -2))
+        XCTAssertEqual(buffer.textBeforeCursor, "今天测试")
+        XCTAssertEqual(buffer.textAfterCursor, "语音")
+
+        buffer.insert("实时")
+        XCTAssertEqual(buffer.text, "今天测试实时语音")
+        XCTAssertEqual(buffer.textBeforeCursor, "今天测试实时")
+
+        XCTAssertTrue(buffer.deleteBackward())
+        XCTAssertEqual(buffer.text, "今天测试实语音")
+
+        XCTAssertFalse(buffer.moveHorizontal(by: 50) == false && buffer.cursorOffset != buffer.characterCount)
+        XCTAssertEqual(buffer.cursorOffset, buffer.characterCount)
+        XCTAssertFalse(buffer.moveHorizontal(by: 1))
+
+        let committed = buffer.takeAllForCommit()
+        XCTAssertEqual(committed, "今天测试实语音")
+        XCTAssertTrue(buffer.isEmpty)
+        XCTAssertFalse(buffer.deleteBackward())
+    }
+
+    func testKeyboardDraftBufferVerticalLineNavigationPreservesColumn() {
+        var buffer = KeyboardDraftBuffer()
+        buffer.insert("abcdef\nxy\n123456")
+        // Cursor at end of line 3 ("123456", col 7 -> offset after "123456")
+        XCTAssertEqual(buffer.lineAndColumn.line, 3)
+        XCTAssertEqual(buffer.lineAndColumn.column, 7)
+
+        XCTAssertTrue(buffer.moveHorizontal(by: -2)) // "1234|56" -> col 5
+        XCTAssertEqual(buffer.textBeforeCursor.hasSuffix("1234"), true)
+
+        // Move up into shorter line 2 ("xy"): clamps to end of "xy", preserving preferredColumn=4
+        XCTAssertTrue(buffer.moveVertical(byLines: -1))
+        XCTAssertEqual(buffer.lineAndColumn.line, 2)
+        XCTAssertEqual(buffer.textBeforeCursor, "abcdef\nxy")
+
+        // Move up again into longer line 1 ("abcdef"): restores preferredColumn=4 ("abcd|ef")
+        XCTAssertTrue(buffer.moveVertical(byLines: -1))
+        XCTAssertEqual(buffer.lineAndColumn.line, 1)
+        XCTAssertEqual(buffer.textBeforeCursor, "abcd")
+        XCTAssertEqual(buffer.textAfterCursor, "ef\nxy\n123456")
+
+        // Move down twice returns cleanly via line 2 to col 5 ("1234|56")
+        XCTAssertTrue(buffer.moveVertical(byLines: 1))
+        XCTAssertEqual(buffer.lineAndColumn.line, 2)
+        XCTAssertTrue(buffer.moveVertical(byLines: 1))
+        XCTAssertEqual(buffer.lineAndColumn.line, 3)
+        XCTAssertEqual(buffer.textAfterCursor, "56")
+    }
+
+    func testHostCursorNavigatorComputesUTF16SafeVerticalAndHorizontalOffsets() {
+        // Surrogate pair emoji at end of before context ("Hi😀") and start of after ("🎉ok")
+        let beforeEmoji = "Hi😀"
+        let afterEmoji = "🎉ok"
+        XCTAssertEqual(
+            HostCursorNavigator.horizontalUTF16Offset(before: beforeEmoji, after: afterEmoji, moveLeft: true),
+            -2
+        )
+        XCTAssertEqual(
+            HostCursorNavigator.horizontalUTF16Offset(before: beforeEmoji, after: afterEmoji, moveLeft: false),
+            2
+        )
+        XCTAssertEqual(HostCursorNavigator.horizontalUTF16Offset(before: "", after: "abc", moveLeft: true), 0)
+        XCTAssertEqual(HostCursorNavigator.horizontalUTF16Offset(before: "abc", after: "", moveLeft: false), 0)
+
+        // Vertical jump across explicit lines preserving column offset
+        let beforeMulti = "abcdef\nxy"
+        let afterMulti = "z\n12345"
+        // Currently at line 2 col 2 ("xy|z"); moving up jumps to "ab|cdef" -> backward offset = 4("cdef"[2..]) + 1(\n) + 2("xy") = -7
+        XCTAssertEqual(
+            HostCursorNavigator.verticalUTF16Offset(before: beforeMulti, after: afterMulti, moveUp: true),
+            -7
+        )
+        // Moving down jumps to "12|345" -> forward offset = 1("z") + 1(\n) + 2("12") = +4
+        XCTAssertEqual(
+            HostCursorNavigator.verticalUTF16Offset(before: beforeMulti, after: afterMulti, moveUp: false),
+            4
+        )
+    }
+
+    @MainActor
+    func testIOSVoiceCoordinatorReloadSharedSettingsPicksUpKeyboardUpdates() {
+        let store = InMemoryIOSSettingsStore(
+            initial: AppSettings(transcriptionMode: .batchHTTP, enableLLMRewrite: false)
+        )
+        let coordinator = IOSVoiceCoordinator(
+            audioService: GatedStartIOSAudioService(),
+            gatewayClient: MockIOSGatewayClient(result: STTResult(text: "ok", provider: "test", latencyMs: 10)),
+            realtimeClient: MockIOSRealtimeClient(session: MockIOSRealtimeSession(events: [], committedText: "")),
+            llmClient: MockIOSLLMClient(rewritten: ""),
+            keychain: InMemoryIOSKeychain(),
+            settingsStore: store,
+            historyStore: InMemoryIOSHistoryStore(),
+            ipcDefaults: testDefaults,
+            enableSystemSideEffects: false
+        )
+
+        XCTAssertEqual(coordinator.settings.transcriptionMode, .batchHTTP)
+        XCTAssertFalse(coordinator.settings.enableLLMRewrite)
+
+        var updated = store.load()
+        updated.transcriptionMode = .realtimeWS
+        updated.enableLLMRewrite = true
+        store.save(updated)
+
+        coordinator.reloadSharedSettings()
+
+        XCTAssertEqual(coordinator.settings.transcriptionMode, .realtimeWS)
+        XCTAssertTrue(coordinator.settings.enableLLMRewrite)
+    }
+
     private func makeSinePCMBuffer(
         frequencyHz: Double,
         sampleRate: Double,

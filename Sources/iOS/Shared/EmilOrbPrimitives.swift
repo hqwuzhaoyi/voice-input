@@ -22,7 +22,10 @@ enum EmilCircularButtonStyle: Equatable, Sendable {
 enum EmilMotion {
     static let duration: TimeInterval = 0.19
     static let ease = Animation.timingCurve(0.23, 1.0, 0.32, 1.0, duration: duration)
-    static let pressEase = Animation.timingCurve(0.23, 1.0, 0.32, 1.0, duration: 0.14)
+    static let pressEase = Animation.timingCurve(0.2, 0.0, 0.0, 1.0, duration: 0.15)
+    static let morphSpring = Animation.spring(duration: 0.34, bounce: 0.0)
+    static let enterEase = Animation.timingCurve(0.2, 0.0, 0.0, 1.0, duration: 0.22)
+    static let exitEase = Animation.timingCurve(0.2, 0.0, 0.0, 1.0, duration: 0.15)
 }
 
 /// Press scale feedback for native SwiftUI `Button`s wrapping `EmilLargeOrbView`.
@@ -34,7 +37,7 @@ struct EmilOrbPressButtonStyle: ButtonStyle {
     }
 }
 
-/// Crossfades an icon layer in place with subtle scale + blur + opacity without tearing down view identity.
+/// Crossfades an icon layer in place with crisp scale + opacity without tearing down view identity.
 struct EmilMorphLayer<Content: View>: View {
     let active: Bool
     @ViewBuilder let content: Content
@@ -42,8 +45,7 @@ struct EmilMorphLayer<Content: View>: View {
     var body: some View {
         content
             .opacity(active ? 1 : 0)
-            .scaleEffect(active ? 1 : 0.84)
-            .blur(radius: active ? 0 : 2)
+            .scaleEffect(active ? 1 : 0.90)
             .animation(EmilMotion.ease, value: active)
             .allowsHitTesting(false)
     }
@@ -284,10 +286,31 @@ struct EmilLargeOrbView: View {
     }
 }
 
-/// Content rendered inside the fixed `54pt` HUD strip above the keyboard orb row.
+/// Adaptive 3-stage layout state for the v10 hardware keyboard deck.
+enum KeyboardDeckStage: Equatable, Sendable {
+    case idle
+    case recording
+    case editing
+}
+
+/// Content rendered inside the fixed `54pt` OLED strip above the v10 keyboard deck.
+/// Strictly carries signals and user text only without explanatory narration.
 enum IOSKeyboardHUDContent {
     case sessionInactive(onActivate: () -> Void)
-    case idle(autoReturn: Bool)
+    case idle
+    case quickSettings(
+        isRealtimeMode: Bool,
+        enableLLMRewrite: Bool,
+        onSelectRealtimeMode: (Bool) -> Void,
+        onTogglePolish: () -> Void,
+        onOpenHostSettings: () -> Void
+    )
+    case draft(
+        buffer: KeyboardDraftBuffer,
+        onDiscard: () -> Void,
+        onCommit: () -> Void,
+        onSelectOffset: (Int) -> Void
+    )
     case starting
     case recording(
         levels: [Float],
@@ -297,58 +320,252 @@ enum IOSKeyboardHUDContent {
         liveTranscript: String
     )
     case processing(isPolishing: Bool)
-    case success(autoReturned: Bool)
+    case success
     case error(message: String, onDismiss: () -> Void)
 }
 
-/// Fixed-height (`54pt`) top HUD strip for `VoiceInputKeyboard`, matching the macOS capsule visual language.
+/// Blinking crimson caret rendered inside the keyboard pre-edit OLED draft strip.
+private struct DraftCaretIndicator: View {
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.55)) { timeline in
+            let visible = Int(timeline.date.timeIntervalSinceReferenceDate / 0.55).isMultiple(of: 2)
+            RoundedRectangle(cornerRadius: 1, style: .continuous)
+                .fill(VoiceInputTheme.danger)
+                .frame(width: 2, height: 16)
+                .opacity(visible ? 1.0 : 0.25)
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func disableScrollEdgeBlur() -> some View {
+        if #available(iOS 26.0, *) {
+            self.scrollEdgeEffectHidden(true, for: .all)
+        } else {
+            self
+        }
+    }
+}
+
+/// Fixed-height (`54pt`) zero-prose top OLED strip for `VoiceInputKeyboard`.
 struct IOSKeyboardHUDStrip: View {
     let content: IOSKeyboardHUDContent
 
     var body: some View {
         ZStack {
             switch content {
+            case .idle:
+                Color.clear
+
+            case .quickSettings(
+                let isRealtimeMode,
+                let enableLLMRewrite,
+                let onSelectRealtimeMode,
+                let onTogglePolish,
+                let onOpenHostSettings
+            ):
+                HStack(spacing: 6) {
+                    HStack(spacing: 4) {
+                        quickSettingChip(
+                            title: "RT",
+                            isSelected: isRealtimeMode,
+                            accent: nil,
+                            action: { onSelectRealtimeMode(true) }
+                        )
+
+                        quickSettingChip(
+                            title: "HTTP",
+                            isSelected: !isRealtimeMode,
+                            accent: nil,
+                            action: { onSelectRealtimeMode(false) }
+                        )
+
+                        Button(action: onTogglePolish) {
+                            HStack(spacing: 3) {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text("AI")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                            }
+                            .foregroundStyle(
+                                enableLLMRewrite
+                                    ? Color(red: 74 / 255, green: 222 / 255, blue: 128 / 255)
+                                    : Color.white.opacity(0.72)
+                            )
+                            .padding(.horizontal, 9)
+                            .frame(height: 26)
+                            .background(
+                                Capsule(style: .circular)
+                                    .fill(
+                                        enableLLMRewrite
+                                            ? VoiceInputTheme.emerald.opacity(0.20)
+                                            : Color.white.opacity(0.08)
+                                    )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(enableLLMRewrite ? "关闭 AI 润色" : "开启 AI 润色")
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Button(action: onOpenHostSettings) {
+                        HStack(spacing: 3) {
+                            Text("App 设置")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 10, weight: .bold))
+                        }
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 10)
+                        .frame(height: 26)
+                        .background(
+                            Capsule(style: .circular)
+                                .fill(Color.white.opacity(0.20))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("打开 App 完整设置")
+                }
+                .padding(.leading, 8)
+                .padding(.trailing, 6)
+                .frame(maxWidth: .infinity)
+                .frame(height: 40)
+                .background(
+                    Capsule(style: .circular)
+                        .fill(VoiceInputTheme.hudSurface)
+                )
+                .overlay(
+                    Capsule(style: .circular)
+                        .strokeBorder(VoiceInputTheme.hudRim, lineWidth: 1)
+                )
+
             case .sessionInactive(let onActivate):
                 Button(action: onActivate) {
                     HStack(spacing: 7) {
                         Circle()
                             .fill(VoiceInputTheme.warning)
                             .frame(width: 7, height: 7)
-                        Text("需先激活后台语音，轻点下方开启")
+                        Image(systemName: "bolt.fill")
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Color(red: 146 / 255, green: 64 / 255, blue: 14 / 255))
-                            .lineLimit(1)
+                            .foregroundStyle(VoiceInputTheme.warning)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 14)
+                    .frame(height: 36)
                     .background(
                         Capsule(style: .circular)
-                            .fill(VoiceInputTheme.warning.opacity(0.14))
+                            .fill(VoiceInputTheme.hudSurface)
                     )
                     .overlay(
                         Capsule(style: .circular)
-                            .strokeBorder(VoiceInputTheme.warning.opacity(0.34), lineWidth: 1)
+                            .strokeBorder(VoiceInputTheme.warning.opacity(0.45), lineWidth: 1)
                     )
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("激活后台语音")
 
-            case .idle(let autoReturn):
-                Text(autoReturn ? "轻点麦克风开始说话 · 自动上屏" : "轻点麦克风开始说话")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+            case .draft(let buffer, let onDiscard, let onCommit, let onSelectOffset):
+                let beforeChars = Array(buffer.textBeforeCursor.enumerated())
+                let afterChars = Array(buffer.textAfterCursor.enumerated())
+                let prefixCount = beforeChars.count
+
+                HStack(spacing: 8) {
+                    Button(action: onDiscard) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundStyle(Color.white.opacity(0.84))
+                            .frame(width: 24, height: 24)
+                            .background(Circle().fill(Color.white.opacity(0.13)))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空草稿")
+
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 0) {
+                                ForEach(beforeChars, id: \.offset) { offset, ch in
+                                    Text(ch == "\n" ? " ↵ " : String(ch))
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(
+                                            ch == "\n"
+                                                ? Color.white.opacity(0.45)
+                                                : Color.white.opacity(0.95)
+                                        )
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .contentShape(Rectangle())
+                                        .onTapGesture {
+                                            onSelectOffset(offset)
+                                        }
+                                }
+
+                                DraftCaretIndicator()
+                                    .padding(.horizontal, 1)
+                                    .id("draft_caret")
+
+                                ForEach(afterChars, id: \.offset) { offset, ch in
+                                    Text(ch == "\n" ? " ↵ " : String(ch))
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(
+                                            ch == "\n"
+                                                ? Color.white.opacity(0.45)
+                                                : Color.white.opacity(0.82)
+                                        )
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .contentShape(Rectangle())
+                                        .onTapGesture {
+                                            onSelectOffset(prefixCount + offset + 1)
+                                        }
+                                }
+                            }
+                            .padding(.horizontal, 4)
+                            .frame(minHeight: 28)
+                        }
+                        .disableScrollEdgeBlur()
+                        .scrollBounceBehavior(.basedOnSize)
+                        .frame(height: 28)
+                        .onAppear {
+                            proxy.scrollTo("draft_caret", anchor: .center)
+                        }
+                        .onChange(of: buffer) { _, _ in
+                            proxy.scrollTo("draft_caret", anchor: .center)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .clipped()
+
+                    Button(action: onCommit) {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 12.5, weight: .bold))
+                            .foregroundStyle(Color(red: 12 / 255, green: 20 / 255, blue: 15 / 255))
+                            .frame(width: 34, height: 28)
+                            .background(
+                                Capsule(style: .circular)
+                                    .fill(VoiceInputTheme.emerald)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("输入到光标处")
+                }
+                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity)
+                .frame(height: 40)
+                .background(
+                    Capsule(style: .circular)
+                        .fill(VoiceInputTheme.hudSurface)
+                )
+                .overlay(
+                    Capsule(style: .circular)
+                        .strokeBorder(VoiceInputTheme.hudRim, lineWidth: 1)
+                )
 
             case .starting:
                 HStack(spacing: 9) {
                     VoicePulseDot(color: VoiceInputTheme.warning)
                     IOSStartingWaveformView()
-                    Text("启动麦克风…")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.92))
-                        .lineLimit(1)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
+                .padding(.horizontal, 14)
+                .frame(height: 40)
                 .background(
                     Capsule(style: .circular)
                         .fill(VoiceInputTheme.hudSurface)
@@ -364,16 +581,16 @@ struct IOSKeyboardHUDStrip: View {
                     ? (isRealtimeConnected ? VoiceInputTheme.emerald : VoiceInputTheme.warning)
                     : VoiceInputTheme.danger
 
-                VStack(spacing: 4) {
+                if trimmed.isEmpty {
                     HStack(spacing: 9) {
                         VoicePulseDot(color: dotColor)
                         VoiceWaveformBarsView(levels: levels)
                         Text(VoiceInputFormatting.timerString(from: duration))
-                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(Color.white.opacity(0.76))
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(Color.white.opacity(0.84))
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, 14)
+                    .frame(height: 40)
                     .background(
                         Capsule(style: .circular)
                             .fill(VoiceInputTheme.hudSurface)
@@ -382,14 +599,17 @@ struct IOSKeyboardHUDStrip: View {
                         Capsule(style: .circular)
                             .strokeBorder(VoiceInputTheme.hudRim, lineWidth: 1)
                     )
+                } else {
+                    HStack(spacing: 9) {
+                        VoicePulseDot(color: dotColor)
+                        VoiceWaveformBarsView(levels: levels)
 
-                    if !trimmed.isEmpty {
                         ScrollViewReader { proxy in
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 0) {
                                     Text(trimmed)
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundStyle(.primary)
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(Color.white.opacity(0.94))
                                         .lineLimit(1)
                                         .fixedSize(horizontal: true, vertical: false)
 
@@ -397,7 +617,12 @@ struct IOSKeyboardHUDStrip: View {
                                         .frame(width: 1, height: 1)
                                         .id("kb_hud_tail")
                                 }
+                                .padding(.horizontal, 2)
+                                .frame(minHeight: 28)
                             }
+                            .disableScrollEdgeBlur()
+                            .scrollBounceBehavior(.basedOnSize)
+                            .frame(height: 28)
                             .onAppear {
                                 proxy.scrollTo("kb_hud_tail", anchor: .trailing)
                             }
@@ -405,19 +630,24 @@ struct IOSKeyboardHUDStrip: View {
                                 proxy.scrollTo("kb_hud_tail", anchor: .trailing)
                             }
                         }
-                        .frame(maxWidth: 332, maxHeight: 16)
-                        .mask(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: .clear, location: 0),
-                                    .init(color: .black, location: 0.08),
-                                    .init(color: .black, location: 1)
-                                ],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                        )
+                        .frame(maxWidth: .infinity)
+                        .clipped()
+
+                        Text(VoiceInputFormatting.timerString(from: duration))
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(Color.white.opacity(0.80))
                     }
+                    .padding(.horizontal, 13)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 40)
+                    .background(
+                        Capsule(style: .circular)
+                            .fill(VoiceInputTheme.hudSurface)
+                    )
+                    .overlay(
+                        Capsule(style: .circular)
+                            .strokeBorder(VoiceInputTheme.hudRim, lineWidth: 1)
+                    )
                 }
 
             case .processing(let isPolishing):
@@ -431,14 +661,9 @@ struct IOSKeyboardHUDStrip: View {
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(Color.white.opacity(0.88))
                     }
-
-                    Text(isPolishing ? "AI 润色中…" : "识别中…")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.92))
-                        .lineLimit(1)
                 }
-                .padding(.horizontal, 13)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 14)
+                .frame(height: 36)
                 .background(
                     Capsule(style: .circular)
                         .fill(VoiceInputTheme.hudSurface)
@@ -448,35 +673,24 @@ struct IOSKeyboardHUDStrip: View {
                         .strokeBorder(VoiceInputTheme.hudRim, lineWidth: 1)
                 )
 
-            case .success(let autoReturned):
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(VoiceInputTheme.emerald)
-                    if autoReturned {
-                        Image(systemName: "return")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Color.white.opacity(0.9))
-                    }
-                    Text(autoReturned ? "已上屏并回车" : "已上屏")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Color(red: 74 / 255, green: 222 / 255, blue: 128 / 255))
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 13)
-                .padding(.vertical, 6)
-                .background(
-                    Capsule(style: .circular)
-                        .fill(VoiceInputTheme.hudSurface)
-                )
-                .overlay(
-                    Capsule(style: .circular)
-                        .fill(VoiceInputTheme.emerald.opacity(0.14))
-                )
-                .overlay(
-                    Capsule(style: .circular)
-                        .strokeBorder(VoiceInputTheme.emerald.opacity(0.42), lineWidth: 1)
-                )
+            case .success:
+                Image(systemName: "checkmark")
+                    .font(.system(size: 13.5, weight: .bold))
+                    .foregroundStyle(VoiceInputTheme.emerald)
+                    .padding(.horizontal, 16)
+                    .frame(height: 36)
+                    .background(
+                        Capsule(style: .circular)
+                            .fill(VoiceInputTheme.hudSurface)
+                    )
+                    .overlay(
+                        Capsule(style: .circular)
+                            .fill(VoiceInputTheme.emerald.opacity(0.14))
+                    )
+                    .overlay(
+                        Capsule(style: .circular)
+                            .strokeBorder(VoiceInputTheme.emerald.opacity(0.45), lineWidth: 1)
+                    )
 
             case .error(let message, let onDismiss):
                 HStack(spacing: 8) {
@@ -499,7 +713,7 @@ struct IOSKeyboardHUDStrip: View {
                     .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .frame(height: 36)
                 .background(
                     Capsule(style: .circular)
                         .fill(VoiceInputTheme.hudSurface)
@@ -512,6 +726,786 @@ struct IOSKeyboardHUDStrip: View {
         }
         .frame(height: 54)
         .frame(maxWidth: .infinity)
+    }
+
+    private func quickSettingChip(
+        title: String,
+        isSelected: Bool,
+        accent: Color?,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(isSelected ? (accent ?? Color.white) : Color.white.opacity(0.72))
+                .padding(.horizontal, 9)
+                .frame(height: 26)
+                .background(
+                    Capsule(style: .circular)
+                        .fill(isSelected ? Color.white.opacity(0.22) : Color.white.opacity(0.08))
+                )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - v10 Matte Sony PCM-D100 × ThinkPad Hardware Primitives
+
+/// Matte hardware color palette without glossy specular highlights or plastic glow.
+private enum AppleHardwarePalette {
+    /// Shutter ring & recording crimson (`#FF3B30`).
+    static let appleRed = Color(red: 255 / 255, green: 59 / 255, blue: 48 / 255)
+    /// Matte cancel red (`#E02E24`) meeting >=4.8:1 contrast with white icon.
+    static let cancelRed = Color(red: 224 / 255, green: 46 / 255, blue: 36 / 255)
+    /// Matte elastomer red for ThinkPad TrackPoint dome (`#D42A22`).
+    static let trackPointRed = Color(red: 212 / 255, green: 42 / 255, blue: 34 / 255)
+    /// Charcoal round shutter keycap (`#2B2D33`).
+    static let shutterCap = Color(red: 43 / 255, green: 45 / 255, blue: 51 / 255)
+    /// Confirm key emerald (`#34C759`) with deep ink icon (`#0B1910`).
+    static let emeraldConfirm = Color(red: 52 / 255, green: 199 / 255, blue: 89 / 255)
+    static let emeraldInk = Color(red: 11 / 255, green: 25 / 255, blue: 16 / 255)
+    /// Obsidian backdrop (`#141416`).
+    static let obsidian = Color(red: 20 / 255, green: 20 / 255, blue: 22 / 255)
+
+    static func aluminumBezelFill(_ colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color(red: 58 / 255, green: 60 / 255, blue: 66 / 255)
+            : Color(red: 220 / 255, green: 222 / 255, blue: 227 / 255)
+    }
+
+    static func aluminumBezelBorder(_ colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.14)
+    }
+
+    static func fasciaFill(_ colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color(red: 19 / 255, green: 20 / 255, blue: 23 / 255)
+            : Color(red: 28 / 255, green: 29 / 255, blue: 33 / 255)
+    }
+
+    static func sideDialFill(_ colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color(red: 36 / 255, green: 38 / 255, blue: 43 / 255)
+            : Color(red: 56 / 255, green: 59 / 255, blue: 66 / 255)
+    }
+
+    static func lcdBackground(_ colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color(red: 25 / 255, green: 34 / 255, blue: 31 / 255)
+            : Color(red: 199 / 255, green: 208 / 255, blue: 203 / 255)
+    }
+
+    static func lcdInk(_ colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color(red: 197 / 255, green: 216 / 255, blue: 206 / 255)
+            : Color(red: 25 / 255, green: 32 / 255, blue: 29 / 255)
+    }
+
+    /// ThinkPad charcoal PBT matte keycap surface harmonizing with the left PCM-D100 fascia.
+    static func pbtKeycapFill(_ colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color(red: 44 / 255, green: 46 / 255, blue: 52 / 255)
+            : Color(red: 35 / 255, green: 37 / 255, blue: 42 / 255)
+    }
+
+    static func pbtKeycapBorder(_ colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark ? Color.white.opacity(0.12) : Color.white.opacity(0.10)
+    }
+
+    static var pbtForeground: Color {
+        Color(red: 245 / 255, green: 245 / 255, blue: 247 / 255)
+    }
+
+    static var recessWellFill: Color {
+        Color(red: 21 / 255, green: 22 / 255, blue: 25 / 255)
+    }
+}
+
+private extension View {
+    /// Crisp Apple physical keycap grounding shadow (1pt bottom lip + soft ambient shadow).
+    func appleKeycapShadow(_ colorScheme: ColorScheme) -> some View {
+        self
+            .shadow(
+                color: Color.black.opacity(colorScheme == .dark ? 0.54 : 0.40),
+                radius: 0.5,
+                x: 0,
+                y: 1
+            )
+            .shadow(
+                color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.14),
+                radius: 2,
+                x: 0,
+                y: 1.5
+            )
+    }
+}
+
+/// Shared matte hardware keycap shell with `0.5pt` hairline border and grounding shadow.
+private struct AppleMatteKeycapBackground: View {
+    let fill: Color
+    let border: Color
+    let cornerRadius: CGFloat
+    let colorScheme: ColorScheme
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .fill(fill)
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(border, lineWidth: 0.5)
+            )
+            .appleKeycapShadow(colorScheme)
+    }
+}
+
+/// Press scale button style tuned for the PCM-D100 deck (`0.96` per better-motion).
+struct RecorderPadPressButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
+            .animation(EmilMotion.pressEase, value: configuration.isPressed)
+    }
+}
+
+/// Tactile press scale style for hardware keycaps (`0.96` per better-motion).
+struct TactileKeyPressButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
+            .animation(EmilMotion.pressEase, value: configuration.isPressed)
+    }
+}
+
+/// Matte Sony PCM-D100 hardware recorder deck (`height: 104pt`, adaptive width across 3 stages):
+/// anodized silver/titanium bezel + concentric matte black faceplate + monochrome LCD + red-ringed REC key.
+struct RecorderHardwarePadView: View {
+    let mode: EmilOrbMode
+    let stage: KeyboardDeckStage
+    let levels: [Float]
+    let duration: TimeInterval
+    let isRealtimeMode: Bool
+    let isRealtimeConnected: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var isRecording: Bool { mode == .recording }
+    private var isStarting: Bool { mode == .starting }
+
+    private var isProcessing: Bool {
+        if case .processing = mode { return true }
+        return false
+    }
+
+    private var isPolishing: Bool {
+        if case .processing(let polishing) = mode { return polishing }
+        return false
+    }
+
+    private var isCompactEditing: Bool {
+        stage == .editing
+    }
+
+    private var averageEnergy: CGFloat {
+        guard !levels.isEmpty else { return 0 }
+        let sum = levels.reduce(Float(0), +)
+        return min(1, max(0, CGFloat(sum) / CGFloat(levels.count)))
+    }
+
+    private var bezelBorderColor: Color {
+        switch mode {
+        case .starting:
+            return VoiceInputTheme.warning.opacity(0.65)
+        case .recording:
+            if isRealtimeMode {
+                return (isRealtimeConnected ? AppleHardwarePalette.emeraldConfirm : VoiceInputTheme.warning).opacity(0.62)
+            }
+            return AppleHardwarePalette.appleRed.opacity(0.58)
+        default:
+            return AppleHardwarePalette.aluminumBezelBorder(colorScheme)
+        }
+    }
+
+    private var lcdBadgeText: String {
+        switch mode {
+        case .sessionInactive: return "OFF"
+        case .idle: return isCompactEditing ? "EDT" : "RDY"
+        case .starting: return isRealtimeMode ? "LINK" : "REC"
+        case .recording:
+            if isRealtimeMode {
+                return isRealtimeConnected ? "LIVE" : "LINK"
+            }
+            return "REC"
+        case .processing(let polishing):
+            return polishing ? "AI" : "STT"
+        case .success:
+            return "OK"
+        }
+    }
+
+    private var lcdTimerText: String {
+        switch mode {
+        case .sessionInactive:
+            return "--:--"
+        case .idle, .success:
+            return isCompactEditing ? Self.mmss(duration) : "00:00"
+        case .starting:
+            return "00:01"
+        case .recording, .processing:
+            return Self.mmss(max(0, duration))
+        }
+    }
+
+    private var silkscreenText: String {
+        switch mode {
+        case .sessionInactive: return "WAKE"
+        case .starting, .recording: return "STOP"
+        case .processing: return "BUSY"
+        case .success: return "DONE"
+        case .idle: return isCompactEditing ? "ADD" : "REC"
+        }
+    }
+
+    private var ringColor: Color {
+        switch mode {
+        case .sessionInactive: return VoiceInputTheme.warning
+        case .processing, .success: return Color.white.opacity(0.22)
+        case .idle, .starting, .recording: return AppleHardwarePalette.appleRed
+        }
+    }
+
+    private var silkColor: Color {
+        switch mode {
+        case .sessionInactive: return VoiceInputTheme.warning
+        case .processing, .success: return Color.white.opacity(0.55)
+        case .idle, .starting, .recording: return AppleHardwarePalette.appleRed
+        }
+    }
+
+    private var litSegmentsL: Int {
+        switch mode {
+        case .sessionInactive: return 0
+        case .idle: return 2
+        case .starting: return 4
+        case .recording:
+            let peak = levels.prefix(5).max() ?? 0
+            let raw = Double(max(averageEnergy, CGFloat(peak)))
+            return min(16, max(4, Int((raw * 14.5).rounded()) + 3))
+        case .processing: return 6
+        case .success: return 16
+        }
+    }
+
+    private var litSegmentsR: Int {
+        switch mode {
+        case .sessionInactive: return 0
+        case .idle: return 2
+        case .starting: return 3
+        case .recording:
+            let tailPeak = levels.suffix(4).max() ?? 0
+            let raw = Double((averageEnergy * 0.8 + CGFloat(tailPeak) * 0.45))
+            return min(16, max(3, Int((raw * 13.0).rounded()) + 2))
+        case .processing: return 6
+        case .success: return 16
+        }
+    }
+
+    private static func mmss(_ duration: TimeInterval) -> String {
+        let clamped = max(0, Int(duration.rounded(.down)))
+        return String(format: "%02d:%02d", clamped / 60, clamped % 60)
+    }
+
+    var body: some View {
+        ZStack {
+            AppleMatteKeycapBackground(
+                fill: AppleHardwarePalette.aluminumBezelFill(colorScheme),
+                border: bezelBorderColor,
+                cornerRadius: 18,
+                colorScheme: colorScheme
+            )
+
+            // Inner concentric matte black faceplate (18 - 4 = 14pt radius)
+            HStack(spacing: isCompactEditing ? 0 : 7) {
+                if !isCompactEditing {
+                    lcdPanel
+                        .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .leading)))
+                }
+
+                shutterColumn
+            }
+            .padding(.horizontal, isCompactEditing ? 5 : 7)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(AppleHardwarePalette.fasciaFill(colorScheme))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+            )
+            .padding(4)
+        }
+        .overlay(alignment: .trailing) {
+            VStack(spacing: 3) {
+                ForEach(0..<4, id: \.self) { _ in
+                    Capsule(style: .continuous)
+                        .fill(Color.white.opacity(0.24))
+                        .frame(width: 2.5, height: 1.5)
+                }
+            }
+            .padding(.vertical, 3)
+            .frame(width: 3, height: 26)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(AppleHardwarePalette.sideDialFill(colorScheme))
+            )
+            .offset(x: 2)
+            .opacity(isCompactEditing ? 0 : 1)
+            .allowsHitTesting(false)
+        }
+        .frame(height: 104)
+        .frame(maxWidth: .infinity)
+        .animation(EmilMotion.ease, value: mode)
+        .animation(.spring(response: 0.16, dampingFraction: 0.78), value: averageEnergy)
+    }
+
+    private var lcdPanel: some View {
+        let lcdBg = AppleHardwarePalette.lcdBackground(colorScheme)
+        let lcdInk = AppleHardwarePalette.lcdInk(colorScheme)
+
+        return VStack(spacing: 2) {
+            // dB scale
+            HStack {
+                Text("-40")
+                Spacer(minLength: 0)
+                Text("-12")
+                Spacer(minLength: 0)
+                Text("0dB")
+            }
+            .font(.system(size: 7, weight: .bold).monospacedDigit())
+            .foregroundStyle(lcdInk.opacity(0.72))
+            .padding(.leading, 10)
+
+            // L / R 16-segment LCD meters
+            VStack(spacing: 2.5) {
+                lcdMeterRow(channel: "L", litCount: litSegmentsL, ink: lcdInk)
+                lcdMeterRow(channel: "R", litCount: litSegmentsR, ink: lcdInk)
+            }
+
+            Spacer(minLength: 0)
+
+            // Inverted status badge + tabular clock
+            HStack(spacing: 4) {
+                Text(lcdBadgeText)
+                    .font(.system(size: 8, weight: .heavy))
+                    .tracking(0.3)
+                    .foregroundStyle(lcdBg)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(lcdInk)
+                    )
+
+                Spacer(minLength: 2)
+
+                Text(lcdTimerText)
+                    .font(.system(size: 14, weight: .heavy).monospacedDigit())
+                    .tracking(-0.3)
+                    .foregroundStyle(lcdInk)
+            }
+
+            // Bottom micro divider & engine status footer
+            Rectangle()
+                .fill(lcdInk.opacity(0.22))
+                .frame(height: 0.5)
+
+            HStack {
+                Text("PCM 16k")
+                Spacer(minLength: 2)
+                if mode == .sessionInactive {
+                    Text("HOLD")
+                } else if isRealtimeMode {
+                    HStack(spacing: 3) {
+                        if isStarting || isRecording {
+                            Circle()
+                                .fill(isRealtimeConnected ? AppleHardwarePalette.emeraldConfirm : VoiceInputTheme.warning)
+                                .frame(width: 4.5, height: 4.5)
+                        }
+                        Text((isStarting || (isRecording && !isRealtimeConnected)) ? "RT …" : "RT")
+                    }
+                } else {
+                    Text("HTTP")
+                }
+            }
+            .font(.system(size: 7.5, weight: .bold))
+            .foregroundStyle(lcdInk.opacity(0.86))
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(lcdBg)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(Color.black.opacity(0.42), lineWidth: 1)
+        )
+    }
+
+    private func lcdMeterRow(channel: String, litCount: Int, ink: Color) -> some View {
+        HStack(spacing: 3) {
+            Text(channel)
+                .font(.system(size: 7.5, weight: .heavy))
+                .foregroundStyle(ink)
+                .frame(width: 7, alignment: .leading)
+
+            HStack(spacing: 1.5) {
+                ForEach(0..<16, id: \.self) { index in
+                    RoundedRectangle(cornerRadius: 0.5, style: .continuous)
+                        .fill(index < litCount ? ink : ink.opacity(0.14))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 4.5)
+                }
+            }
+        }
+    }
+
+    private var shutterColumn: some View {
+        VStack(spacing: 4) {
+            Text(silkscreenText)
+                .font(.system(size: 7.5, weight: .heavy))
+                .tracking(0.6)
+                .foregroundStyle(silkColor)
+
+            ZStack {
+                Circle()
+                    .strokeBorder(ringColor, lineWidth: 2.5)
+                    .frame(width: 44, height: 44)
+
+                ZStack {
+                    Circle()
+                        .fill(AppleHardwarePalette.shutterCap)
+                        .frame(width: 33, height: 33)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                        )
+                        .shadow(color: Color.black.opacity(0.55), radius: 1, x: 0, y: 1)
+
+                    EmilMorphLayer(active: mode == .idle) {
+                        Circle()
+                            .fill(AppleHardwarePalette.appleRed)
+                            .frame(width: 11, height: 11)
+                    }
+
+                    EmilMorphLayer(active: mode == .sessionInactive) {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(VoiceInputTheme.warning)
+                    }
+
+                    EmilMorphLayer(active: isStarting || isRecording) {
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .fill(
+                                isRecording
+                                    ? AppleHardwarePalette.appleRed
+                                    : AppleHardwarePalette.appleRed.opacity(0.75)
+                            )
+                            .frame(width: 11, height: 11)
+                    }
+
+                    EmilMorphLayer(active: isProcessing) {
+                        EmilOrbSpinnerView(active: isProcessing, isPolishing: isPolishing)
+                            .scaleEffect(0.74)
+                    }
+
+                    EmilMorphLayer(active: mode == .success) {
+                        EmilOrbCheckmarkView(active: mode == .success, size: 16)
+                    }
+                }
+            }
+        }
+        .frame(width: 46)
+    }
+}
+
+/// Independent ThinkPad charcoal PBT TrackPoint square hardware pad (`92×104pt` in idle, exact `104×104pt` square in editing).
+struct TactileTrackPointKeyView: View {
+    let joystickActive: Bool
+    let litUp: Bool
+    let litDown: Bool
+    let litLeft: Bool
+    let litRight: Bool
+    let domeOffset: CGSize
+    let isDisabled: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var borderColor: Color {
+        joystickActive
+            ? AppleHardwarePalette.trackPointRed.opacity(0.72)
+            : AppleHardwarePalette.pbtKeycapBorder(colorScheme)
+    }
+
+    private var cueColor: Color {
+        AppleHardwarePalette.pbtForeground.opacity(0.45)
+    }
+
+    var body: some View {
+        ZStack {
+            AppleMatteKeycapBackground(
+                fill: AppleHardwarePalette.pbtKeycapFill(colorScheme),
+                border: borderColor,
+                cornerRadius: 16,
+                colorScheme: colorScheme
+            )
+
+            // Symmetrical 4-way edge cues inside the square hardware block
+            Image(systemName: "chevron.up")
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundStyle(cueColor)
+                .frame(maxHeight: .infinity, alignment: .top)
+                .padding(.top, 9)
+
+            Image(systemName: "chevron.down")
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundStyle(cueColor)
+                .frame(maxHeight: .infinity, alignment: .bottom)
+                .padding(.bottom, 9)
+
+            Image(systemName: "chevron.left")
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundStyle(cueColor)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 9)
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundStyle(cueColor)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.trailing, 9)
+
+            // Centered 44pt recessed circular well + 26pt matte elastomer crimson dome
+            ZStack {
+                Circle()
+                    .fill(AppleHardwarePalette.recessWellFill)
+                    .frame(width: 44, height: 44)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(
+                                joystickActive
+                                    ? AppleHardwarePalette.trackPointRed.opacity(0.70)
+                                    : Color.white.opacity(0.14),
+                                lineWidth: 0.5
+                            )
+                    )
+
+                ZStack {
+                    Circle()
+                        .fill(AppleHardwarePalette.trackPointRed)
+                        .frame(width: 26, height: 26)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(Color.black.opacity(0.24), lineWidth: 0.5)
+                        )
+                        .shadow(color: Color.black.opacity(0.28), radius: 1, x: 0, y: 1)
+
+                    VStack(spacing: 3) {
+                        ForEach(0..<3, id: \.self) { _ in
+                            HStack(spacing: 3) {
+                                ForEach(0..<3, id: \.self) { _ in
+                                    Circle()
+                                        .fill(Color(red: 90 / 255, green: 12 / 255, blue: 8 / 255).opacity(0.38))
+                                        .frame(width: 1.8, height: 1.8)
+                                }
+                            }
+                        }
+                    }
+                }
+                .offset(domeOffset)
+                .animation(.easeOut(duration: 0.08), value: domeOffset)
+
+                if joystickActive {
+                    directionPip(systemName: "chevron.up", lit: litUp).offset(y: -26)
+                    directionPip(systemName: "chevron.down", lit: litDown).offset(y: 26)
+                    directionPip(systemName: "chevron.left", lit: litLeft).offset(x: -26)
+                    directionPip(systemName: "chevron.right", lit: litRight).offset(x: 26)
+                }
+            }
+            .frame(width: 44, height: 44)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 104)
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .opacity(isDisabled ? 0.36 : 1.0)
+        .animation(EmilMotion.ease, value: joystickActive)
+        .animation(EmilMotion.ease, value: isDisabled)
+    }
+
+    private func directionPip(systemName: String, lit: Bool) -> some View {
+        ZStack {
+            Circle()
+                .fill(lit ? AppleHardwarePalette.trackPointRed : AppleHardwarePalette.obsidian)
+                .frame(width: 15, height: 15)
+            Image(systemName: systemName)
+                .font(.system(size: 8, weight: .bold))
+                .foregroundStyle(.white)
+        }
+        .opacity(lit ? 1.0 : 0.70)
+        .scaleEffect(lit ? 1.15 : 1.0)
+        .shadow(color: Color.black.opacity(0.20), radius: 1, x: 0, y: 0.5)
+        .animation(.easeOut(duration: 0.08), value: lit)
+    }
+}
+
+/// Top keycap of the right action column (`height: 48pt`, `maxWidth: .infinity`): ThinkPad charcoal PBT Delete key.
+struct TactileDeleteKeyView: View {
+    let isDisabled: Bool
+    let isPressed: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ZStack {
+            AppleMatteKeycapBackground(
+                fill: AppleHardwarePalette.pbtKeycapFill(colorScheme),
+                border: AppleHardwarePalette.pbtKeycapBorder(colorScheme),
+                cornerRadius: 12,
+                colorScheme: colorScheme
+            )
+
+            Image(systemName: "delete.left")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(AppleHardwarePalette.pbtForeground)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 48)
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .scaleEffect(isPressed ? 0.96 : 1.0)
+        .opacity(isDisabled ? 0.36 : 1.0)
+        .animation(EmilMotion.pressEase, value: isPressed)
+        .animation(EmilMotion.ease, value: isDisabled)
+    }
+}
+
+/// Bottom keycap of the right action column (`height: 48pt`, `maxWidth: .infinity`):
+/// Charcoal Return in `idle`, smoothly morphing into Matte Emerald Confirm (`✓`) in `editing`.
+struct TactileReturnKeyView: View {
+    let isCommitMode: Bool
+    let isDisabled: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ZStack {
+            AppleMatteKeycapBackground(
+                fill: isCommitMode
+                    ? AppleHardwarePalette.emeraldConfirm
+                    : AppleHardwarePalette.pbtKeycapFill(colorScheme),
+                border: isCommitMode
+                    ? Color.black.opacity(0.10)
+                    : AppleHardwarePalette.pbtKeycapBorder(colorScheme),
+                cornerRadius: 12,
+                colorScheme: colorScheme
+            )
+
+            EmilMorphLayer(active: !isCommitMode) {
+                Image(systemName: "return")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(AppleHardwarePalette.pbtForeground)
+            }
+
+            EmilMorphLayer(active: isCommitMode) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(AppleHardwarePalette.emeraldInk)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 48)
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .opacity(isDisabled ? 0.36 : 1.0)
+        .animation(EmilMotion.enterEase, value: isCommitMode)
+        .animation(EmilMotion.ease, value: isDisabled)
+    }
+}
+
+/// Full-height recording Cancel keycap (`height: 104pt`, `maxWidth: .infinity`) shown only while recording.
+struct TactileCancelKeyView: View {
+    var body: some View {
+        ZStack {
+            AppleMatteKeycapBackground(
+                fill: AppleHardwarePalette.cancelRed,
+                border: Color.black.opacity(0.14),
+                cornerRadius: 14,
+                colorScheme: .dark
+            )
+
+            Image(systemName: "xmark")
+                .font(.system(size: 19, weight: .bold))
+                .foregroundStyle(Color.white)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 104)
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+}
+
+/// Top-right `34×34pt` matte circular settings gear toggle above the keyboard deck.
+struct KeyboardSettingsGearButton: View {
+    let isActive: Bool
+    let action: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var fillColor: Color {
+        if isActive {
+            return AppleHardwarePalette.pbtKeycapFill(colorScheme)
+        }
+        return colorScheme == .dark
+            ? Color.white.opacity(0.10)
+            : Color.white.opacity(0.88)
+    }
+
+    private var borderColor: Color {
+        if isActive {
+            return Color.white.opacity(0.16)
+        }
+        return colorScheme == .dark
+            ? Color.white.opacity(0.14)
+            : Color.black.opacity(0.10)
+    }
+
+    private var iconColor: Color {
+        if isActive {
+            return AppleHardwarePalette.pbtForeground
+        }
+        return colorScheme == .dark
+            ? AppleHardwarePalette.pbtForeground
+            : Color(red: 28 / 255, green: 29 / 255, blue: 33 / 255)
+    }
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(fillColor)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(borderColor, lineWidth: 0.5)
+                    )
+                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.08), radius: 1, x: 0, y: 1)
+
+                Image(systemName: "gearshape")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(iconColor)
+            }
+            .frame(width: 34, height: 34)
+        }
+        .buttonStyle(TactileKeyPressButtonStyle())
+        .accessibilityLabel(isActive ? "关闭快捷设置" : "快捷设置")
     }
 }
 
@@ -615,6 +1609,7 @@ struct IOSAppRecordingHUDCard: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 12)
                     }
+                    .disableScrollEdgeBlur()
                     .frame(minHeight: 72, maxHeight: 220)
                     .fixedSize(horizontal: false, vertical: true)
                     .onAppear {

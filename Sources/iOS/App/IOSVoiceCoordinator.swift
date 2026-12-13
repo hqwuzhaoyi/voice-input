@@ -1,6 +1,7 @@
 import ActivityKit
 import Foundation
 import Observation
+import OSLog
 import UIKit
 
 /// Central `@MainActor` state machine and pipeline coordinator for `VoiceInputiOS`.
@@ -9,6 +10,8 @@ import UIKit
 @MainActor
 @Observable
 final class IOSVoiceCoordinator {
+    private static let logger = Logger(subsystem: "com.shawn.voiceinput.ios", category: "coordinator")
+
     enum UIState: Equatable, Sendable {
         case idle
         case starting
@@ -118,6 +121,17 @@ final class IOSVoiceCoordinator {
         self.gatewayAPIKey = (try? keychain.read(key: .gatewayAPIKey)) ?? ""
         self.llmAPIKey = (try? keychain.read(key: .llmAPIKey)) ?? ""
 
+        backgroundAudioController?.onBackgroundSessionInvalidated = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                Self.logger.warning("Background audio session invalidated externally")
+                self.isBackgroundSessionActive = false
+                self.sessionActivatedFromKeyboard = false
+                self.publishIPCState()
+                await self.syncLiveActivity()
+            }
+        }
+
         if enableSystemSideEffects {
             setupDarwinObservers()
             terminateObserver = NotificationCenter.default.addObserver(
@@ -158,6 +172,7 @@ final class IOSVoiceCoordinator {
 
     func start(probeGateway: Bool = true) async {
         isMicrophoneAuthorized = IOSAudioRecordingService.isMicrophoneAuthorized
+        reconcileBackgroundSessionState()
         guard !isStarted else { return }
         isStarted = true
 
@@ -171,9 +186,46 @@ final class IOSVoiceCoordinator {
 
     func refreshStatus() async {
         isMicrophoneAuthorized = IOSAudioRecordingService.isMicrophoneAuthorized
+        reconcileBackgroundSessionState()
         history = (try? await historyStore.loadEntries()) ?? history
         settings = settingsStore.load()
         publishIPCState()
+    }
+
+    func handleHostPing() async {
+        let wasActive = isBackgroundSessionActive
+        if isBackgroundSessionActive,
+           let backgroundAudioController,
+           !backgroundAudioController.isBackgroundSessionRunning {
+            await backgroundAudioController.endBackgroundSession()
+            isBackgroundSessionActive = false
+            sessionActivatedFromKeyboard = false
+            await syncLiveActivity()
+        }
+        Self.logger.notice("handleHostPing wasActive=\(wasActive) nowActive=\(self.isBackgroundSessionActive)")
+        publishIPCState()
+    }
+
+    /// Reloads shared `AppSettings` written by the keyboard extension so mode / AI polish toggles take effect immediately.
+    func reloadSharedSettings() {
+        let loaded = settingsStore.load()
+        guard loaded != settings else { return }
+        settings = loaded
+        Self.logger.notice("Reloaded shared settings mode=\(loaded.transcriptionMode.rawValue) polish=\(loaded.enableLLMRewrite)")
+        if enableSystemSideEffects {
+            Task { [weak self] in
+                await self?.syncLiveActivity()
+            }
+        }
+    }
+
+    private func reconcileBackgroundSessionState() {
+        if isBackgroundSessionActive,
+           let backgroundAudioController,
+           !backgroundAudioController.isBackgroundSessionRunning {
+            isBackgroundSessionActive = false
+            sessionActivatedFromKeyboard = false
+        }
     }
 
     func requestMicrophonePermission() async {
@@ -233,6 +285,7 @@ final class IOSVoiceCoordinator {
     }
 
     func setBackgroundSessionEnabled(_ enabled: Bool) async {
+        Self.logger.notice("setBackgroundSessionEnabled enabled=\(enabled)")
         if enabled {
             do {
                 try await backgroundAudioController?.prepareBackgroundSession()
@@ -241,6 +294,7 @@ final class IOSVoiceCoordinator {
                 publishIPCState()
                 await syncLiveActivity()
             } catch {
+                Self.logger.error("setBackgroundSessionEnabled(true) failed: \(error.localizedDescription)")
                 isBackgroundSessionActive = false
                 state = .error(message: error.localizedDescription, canRetry: false)
                 publishIPCState(errorMessage: error.localizedDescription)
@@ -288,6 +342,7 @@ final class IOSVoiceCoordinator {
             return
         }
 
+        Self.logger.notice("startRecording requested bgActive=\(self.isBackgroundSessionActive)")
         recordingAttemptID &+= 1
         let attemptID = recordingAttemptID
 
@@ -303,6 +358,7 @@ final class IOSVoiceCoordinator {
             isMicrophoneAuthorized = true
         } catch {
             guard recordingAttemptID == attemptID else { return }
+            Self.logger.error("startRecording failed: \(error.localizedDescription)")
             fireErrorHaptic()
             state = .error(message: error.localizedDescription, canRetry: false)
             publishIPCState(errorMessage: error.localizedDescription)
@@ -315,6 +371,7 @@ final class IOSVoiceCoordinator {
             return
         }
 
+        Self.logger.notice("startRecording entered recording state attemptID=\(attemptID)")
         fireImpactHaptic(.medium)
         state = .recording(liveTranscript: "")
         publishIPCState()
@@ -347,6 +404,7 @@ final class IOSVoiceCoordinator {
         do {
             recording = try await audioService.stopRecording()
         } catch {
+            Self.logger.error("stopRecording failed: \(error.localizedDescription)")
             pcmForwardTask?.cancel()
             pcmForwardTask = nil
             await teardownRealtimeSession()
@@ -395,6 +453,7 @@ final class IOSVoiceCoordinator {
     }
 
     func cancelRecording() async {
+        Self.logger.notice("cancelRecording invoked")
         recordingAttemptID &+= 1
         cancelActiveRecordingTasks()
         await teardownRealtimeSession()
@@ -734,11 +793,13 @@ final class IOSVoiceCoordinator {
         darwinObserver = DarwinNotificationObserver(registrations: [
             (SharedDictationIPC.Command.startRecord, { @MainActor @Sendable [weak self] in
                 Task { @MainActor [weak self] in
+                    self?.reloadSharedSettings()
                     await self?.startRecording()
                 }
             }),
             (SharedDictationIPC.Command.toggleRecord, { @MainActor @Sendable [weak self] in
                 Task { @MainActor [weak self] in
+                    self?.reloadSharedSettings()
                     await self?.toggleRecording()
                 }
             }),
@@ -755,6 +816,16 @@ final class IOSVoiceCoordinator {
             (SharedDictationIPC.Command.endSession, { @MainActor @Sendable [weak self] in
                 Task { @MainActor [weak self] in
                     await self?.setBackgroundSessionEnabled(false)
+                }
+            }),
+            (SharedDictationIPC.Command.ping, { @MainActor @Sendable [weak self] in
+                Task { @MainActor [weak self] in
+                    await self?.handleHostPing()
+                }
+            }),
+            (SharedDictationIPC.Command.settingsChanged, { @MainActor @Sendable [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.reloadSharedSettings()
                 }
             })
         ])

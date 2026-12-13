@@ -11,6 +11,7 @@ final class VoiceInputKeyboardViewController: UIInputViewController {
     private var darwinObserver: DarwinNotificationObserver?
     private var hostingController: UIHostingController<KeyboardCanvasView>?
     private var ackWatchdogTask: Task<Void, Never>?
+    private var livenessCheckTask: Task<Void, Never>?
     private var isViewVisible = false
 
     override func viewDidLoad() {
@@ -42,12 +43,38 @@ final class VoiceInputKeyboardViewController: UIInputViewController {
             onNextKeyboard: { [weak self] in
                 self?.advanceToNextInputMode()
             },
-            onReturn: { [weak self] in
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                self?.textDocumentProxy.insertText("\n")
+            onReturnTap: { [weak self] in
+                self?.handleReturnTap()
             },
             onDeleteBackward: { [weak self] in
-                self?.textDocumentProxy.deleteBackward()
+                self?.handleDeleteBackward()
+            },
+            onCommitDraft: { [weak self] in
+                self?.handleCommitDraft()
+            },
+            onDiscardDraft: { [weak self] in
+                self?.handleDiscardDraft()
+            },
+            onSelectDraftOffset: { [weak self] offset in
+                self?.handleSelectDraftOffset(offset)
+            },
+            onTrackPointActivate: { [weak self] in
+                self?.handleTrackPointActivate()
+            },
+            onTrackPointStep: { [weak self] dx, dy in
+                self?.handleTrackPointStep(dx: dx, dy: dy)
+            },
+            onToggleQuickSettings: { [weak self] in
+                self?.handleToggleQuickSettings()
+            },
+            onSelectRealtimeMode: { [weak self] isRealtime in
+                self?.handleSetTranscriptionMode(isRealtime ? .realtimeWS : .batchHTTP)
+            },
+            onToggleLLMRewrite: { [weak self] in
+                self?.handleToggleLLMRewrite()
+            },
+            onOpenAppSettings: { [weak self] in
+                self?.handleOpenAppSettings()
             }
         )
 
@@ -56,7 +83,7 @@ final class VoiceInputKeyboardViewController: UIInputViewController {
         hosting.view.translatesAutoresizingMaskIntoConstraints = false
         addChild(hosting)
         view.addSubview(hosting.view)
-        let heightConstraint = hosting.view.heightAnchor.constraint(equalToConstant: 188)
+        let heightConstraint = hosting.view.heightAnchor.constraint(equalToConstant: 196)
         heightConstraint.priority = UILayoutPriority(999)
         NSLayoutConstraint.activate([
             hosting.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -78,7 +105,8 @@ final class VoiceInputKeyboardViewController: UIInputViewController {
         stateModel.needsSwitchKey = needsInputModeSwitchKey
         stateModel.refreshSettings()
         stateModel.refreshSnapshotOnly()
-        consumeAndInsertPendingText()
+        verifyHostLivenessIfNeeded()
+        consumePendingTranscriptToDraft()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -90,12 +118,15 @@ final class VoiceInputKeyboardViewController: UIInputViewController {
         stateModel.needsSwitchKey = needsInputModeSwitchKey
         stateModel.refreshSettings()
         stateModel.refreshSnapshotOnly()
-        consumeAndInsertPendingText()
+        verifyHostLivenessIfNeeded()
+        consumePendingTranscriptToDraft()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         isViewVisible = false
+        livenessCheckTask?.cancel()
+        livenessCheckTask = nil
         ackWatchdogTask?.cancel()
         ackWatchdogTask = nil
         darwinObserver = nil
@@ -107,6 +138,8 @@ final class VoiceInputKeyboardViewController: UIInputViewController {
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         isViewVisible = false
+        livenessCheckTask?.cancel()
+        livenessCheckTask = nil
         ackWatchdogTask?.cancel()
         ackWatchdogTask = nil
         darwinObserver = nil
@@ -120,6 +153,8 @@ final class VoiceInputKeyboardViewController: UIInputViewController {
         darwinObserver = DarwinNotificationObserver(registrations: [
             (SharedDictationIPC.Event.stateChanged, { @MainActor @Sendable [weak self] in
                 guard let self else { return }
+                self.livenessCheckTask?.cancel()
+                self.livenessCheckTask = nil
                 let previousPhase = self.stateModel.snapshot.phase
                 self.stateModel.refreshSnapshotOnly()
                 let phase = self.stateModel.snapshot.phase
@@ -135,17 +170,55 @@ final class VoiceInputKeyboardViewController: UIInputViewController {
                     self.stateModel.refreshSettings()
                 }
                 if self.stateModel.snapshot.pendingInsertText != nil {
-                    self.consumeAndInsertPendingText()
+                    self.consumePendingTranscriptToDraft()
                 }
             }),
             (SharedDictationIPC.Event.transcriptReady, { @MainActor @Sendable [weak self] in
                 guard let self else { return }
+                self.livenessCheckTask?.cancel()
+                self.livenessCheckTask = nil
                 self.ackWatchdogTask?.cancel()
                 self.ackWatchdogTask = nil
-                self.consumeAndInsertPendingText()
+                self.consumePendingTranscriptToDraft()
                 self.stateModel.refreshSnapshotOnly()
             })
         ])
+    }
+
+    private func verifyHostLivenessIfNeeded() {
+        livenessCheckTask?.cancel()
+        livenessCheckTask = nil
+
+        let snapshot = stateModel.snapshot
+        guard hasFullAccess, snapshot.sessionActive, snapshot.phase == .idle else {
+            return
+        }
+
+        let baselineUpdatedAt = snapshot.updatedAt
+        SharedDictationIPC.postDarwinNotification(SharedDictationIPC.Command.ping)
+
+        livenessCheckTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled, let self, self.isViewVisible else { return }
+            self.livenessCheckTask = nil
+
+            self.stateModel.refreshSnapshotOnly()
+            let current = self.stateModel.snapshot
+            guard current.sessionActive,
+                  current.phase == .idle,
+                  current.updatedAt == baselineUpdatedAt
+            else {
+                return
+            }
+
+            Self.logger.warning("Host ping timed out; clearing stale sessionActive flag")
+            var cleared = current
+            cleared.sessionActive = false
+            cleared.phase = .idle
+            cleared.updatedAt = Date()
+            SharedDictationIPC.saveSnapshot(cleared)
+            self.stateModel.refreshSnapshotOnly()
+        }
     }
 
     private func handleActivateSession() {
@@ -170,6 +243,7 @@ final class VoiceInputKeyboardViewController: UIInputViewController {
     }
 
     private func handlePrimaryOrbTap() {
+        stateModel.isQuickSettingsOpen = false
         guard hasFullAccess else {
             if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
                 openHostURL(settingsURL)
@@ -229,7 +303,7 @@ final class VoiceInputKeyboardViewController: UIInputViewController {
             cleared.updatedAt = Date()
             SharedDictationIPC.saveSnapshot(cleared)
             self.stateModel.refreshSnapshotOnly()
-            self.stateModel.showError("后台会话已暂停，请轻点下方重新激活")
+            self.stateModel.showError("后台会话已断开，请轻点下方激活语音")
         }
     }
 
@@ -252,37 +326,147 @@ final class VoiceInputKeyboardViewController: UIInputViewController {
         }
     }
 
-    private func consumeAndInsertPendingText() {
+    private func consumePendingTranscriptToDraft() {
         guard isViewVisible, Self.activeController === self, hasFullAccess else { return }
         guard let text = SharedDictationIPC.consumePendingInsertText() else { return }
-        let autoReturn = stateModel.autoReturnAfterInsert
         let cleaned = text.hasSuffix("\n") ? String(text.dropLast()) : text
-        Self.logger.notice("Inserting transcript len=\(cleaned.count) autoReturn=\(autoReturn)")
+        Self.logger.notice("Buffering transcript to keyboard draft len=\(cleaned.count)")
         if !cleaned.isEmpty {
-            textDocumentProxy.insertText(cleaned)
+            stateModel.draftBuffer.insert(cleaned)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
-        if autoReturn {
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(35))
-                self?.textDocumentProxy.insertText("\n")
-            }
-        }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        stateModel.flashInsertedFeedback()
         stateModel.refreshSnapshotOnly()
     }
 
+    private func handleCommitDraft() {
+        let committed = stateModel.draftBuffer.takeAllForCommit()
+        guard !committed.isEmpty else { return }
+        Self.logger.notice("Committing keyboard draft len=\(committed.count)")
+        textDocumentProxy.insertText(committed)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        stateModel.flashInsertedFeedback()
+    }
+
+    private func handleDiscardDraft() {
+        guard !stateModel.draftBuffer.isEmpty else { return }
+        stateModel.draftBuffer.clear()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func handleSelectDraftOffset(_ offset: Int) {
+        guard !stateModel.draftBuffer.isEmpty else { return }
+        stateModel.draftBuffer.setCursor(offset: offset)
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    private func handleDeleteBackward() {
+        stateModel.isQuickSettingsOpen = false
+        if !stateModel.draftBuffer.isEmpty {
+            stateModel.draftBuffer.deleteBackward()
+        } else {
+            textDocumentProxy.deleteBackward()
+        }
+    }
+
+    private func handleReturnTap() {
+        stateModel.isQuickSettingsOpen = false
+        if !stateModel.draftBuffer.isEmpty {
+            handleCommitDraft()
+        } else {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            textDocumentProxy.insertText("\n")
+        }
+    }
+
+    private func handleTrackPointActivate() {
+        stateModel.isQuickSettingsOpen = false
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    private func handleToggleQuickSettings() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        stateModel.isQuickSettingsOpen.toggle()
+    }
+
+    private func handleSetTranscriptionMode(_ newMode: TranscriptionMode) {
+        let store = SettingsStore(userDefaults: SharedAppGroup.userDefaults)
+        var updated = store.load()
+        guard updated.transcriptionMode != newMode else { return }
+        updated.transcriptionMode = newMode
+        store.save(updated)
+        stateModel.refreshSettings()
+        SharedDictationIPC.postDarwinNotification(SharedDictationIPC.Command.settingsChanged)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func handleToggleLLMRewrite() {
+        let store = SettingsStore(userDefaults: SharedAppGroup.userDefaults)
+        var updated = store.load()
+        updated.enableLLMRewrite.toggle()
+        store.save(updated)
+        stateModel.refreshSettings()
+        SharedDictationIPC.postDarwinNotification(SharedDictationIPC.Command.settingsChanged)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func handleOpenAppSettings() {
+        stateModel.isQuickSettingsOpen = false
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if let url = URL(string: "voiceinput://settings") {
+            openHostURL(url)
+        }
+    }
+
+    private func handleTrackPointStep(dx: Int, dy: Int) {
+        var moved = false
+        if !stateModel.draftBuffer.isEmpty {
+            if dy != 0 {
+                moved = stateModel.draftBuffer.moveVertical(byLines: dy) || moved
+            }
+            if dx != 0 {
+                moved = stateModel.draftBuffer.moveHorizontal(by: dx) || moved
+            }
+        } else {
+            if dy != 0 {
+                let before = textDocumentProxy.documentContextBeforeInput ?? ""
+                let after = textDocumentProxy.documentContextAfterInput ?? ""
+                let offset = HostCursorNavigator.verticalUTF16Offset(before: before, after: after, moveUp: dy < 0)
+                if offset != 0 {
+                    textDocumentProxy.adjustTextPosition(byCharacterOffset: offset)
+                    moved = true
+                }
+            }
+            if dx != 0 {
+                let before = textDocumentProxy.documentContextBeforeInput ?? ""
+                let after = textDocumentProxy.documentContextAfterInput ?? ""
+                let offset = HostCursorNavigator.horizontalUTF16Offset(before: before, after: after, moveLeft: dx < 0)
+                if offset != 0 {
+                    textDocumentProxy.adjustTextPosition(byCharacterOffset: offset)
+                    moved = true
+                }
+            }
+        }
+
+        if moved {
+            UISelectionFeedbackGenerator().selectionChanged()
+        }
+    }
+
     private func openHostURL(_ url: URL) {
-        Self.logger.notice("Opening host URL from keyboard extension")
+        Self.logger.notice("Opening host URL from keyboard extension: \(url.absoluteString)")
         var responder: UIResponder? = self
         while let current = responder {
             if let application = current as? UIApplication {
-                application.open(url, options: [:], completionHandler: nil)
+                application.open(url, options: [:]) { success in
+                    Self.logger.notice("UIApplication.open completed success=\(success)")
+                }
                 return
             }
             responder = current.next
         }
-        extensionContext?.open(url, completionHandler: nil)
+        extensionContext?.open(url) { success in
+            Self.logger.notice("extensionContext.open completed success=\(success)")
+        }
     }
 }
 
@@ -305,9 +489,12 @@ private final class KeyboardExtensionState {
     var snapshot: DictationIPCSnapshot = .idle
     var mode: TranscriptionMode = .realtimeWS
     var autoReturnAfterInsert: Bool = true
+    var enableLLMRewrite: Bool = false
+    var isQuickSettingsOpen: Bool = false
     var justInserted: Bool = false
     var isOptimisticStarting: Bool = false
     var errorBannerMessage: String?
+    var draftBuffer = KeyboardDraftBuffer()
 
     @ObservationIgnored private var resetFeedbackTask: Task<Void, Never>?
     @ObservationIgnored private var errorDismissTask: Task<Void, Never>?
@@ -347,6 +534,7 @@ private final class KeyboardExtensionState {
         let settings = SettingsStore(userDefaults: SharedAppGroup.userDefaults).load()
         mode = settings.transcriptionMode
         autoReturnAfterInsert = settings.autoReturnAfterInsert
+        enableLLMRewrite = settings.enableLLMRewrite
     }
 
     func refreshSnapshotOnly() {
@@ -431,11 +619,28 @@ private struct KeyboardCanvasView: View {
     let onDismissError: () -> Void
     let onOpenSettings: () -> Void
     let onNextKeyboard: () -> Void
-    let onReturn: () -> Void
+    let onReturnTap: () -> Void
     let onDeleteBackward: () -> Void
+    let onCommitDraft: () -> Void
+    let onDiscardDraft: () -> Void
+    let onSelectDraftOffset: (_ offset: Int) -> Void
+    let onTrackPointActivate: () -> Void
+    let onTrackPointStep: (_ dx: Int, _ dy: Int) -> Void
+    let onToggleQuickSettings: () -> Void
+    let onSelectRealtimeMode: (_ isRealtime: Bool) -> Void
+    let onToggleLLMRewrite: () -> Void
+    let onOpenAppSettings: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var isDeleting = false
     @State private var repeatDeleteTask: Task<Void, Never>?
+
+    @State private var joystickActive = false
+    @State private var domeOffset: CGSize = .zero
+    @State private var dragTranslation: CGSize = .zero
+    @State private var litDirections: (up: Bool, down: Bool, left: Bool, right: Bool) = (false, false, false, false)
+    @State private var joystickRepeatTask: Task<Void, Never>?
 
     private var displayState: KeyboardDisplayState {
         state.displayState
@@ -459,6 +664,20 @@ private struct KeyboardCanvasView: View {
         }
     }
 
+    private var deckStage: KeyboardDeckStage {
+        if isStartingOrRecording {
+            return .recording
+        }
+        if !state.draftBuffer.isEmpty && !isBusyPhase {
+            return .editing
+        }
+        return .idle
+    }
+
+    private var morphAnimation: Animation {
+        reduceMotion ? .easeOut(duration: 0.16) : EmilMotion.morphSpring
+    }
+
     private var orbMode: EmilOrbMode {
         switch displayState {
         case .needsFullAccess, .sessionInactive:
@@ -477,11 +696,28 @@ private struct KeyboardCanvasView: View {
     }
 
     private var hudContent: IOSKeyboardHUDContent {
+        if state.isQuickSettingsOpen && deckStage != .recording {
+            return .quickSettings(
+                isRealtimeMode: state.mode == .realtimeWS,
+                enableLLMRewrite: state.enableLLMRewrite,
+                onSelectRealtimeMode: onSelectRealtimeMode,
+                onTogglePolish: onToggleLLMRewrite,
+                onOpenHostSettings: onOpenAppSettings
+            )
+        }
         switch displayState {
         case .needsFullAccess, .sessionInactive:
             return .sessionInactive(onActivate: onActivateSession)
         case .idle:
-            return .idle(autoReturn: state.autoReturnAfterInsert)
+            if !state.draftBuffer.isEmpty {
+                return .draft(
+                    buffer: state.draftBuffer,
+                    onDiscard: onDiscardDraft,
+                    onCommit: onCommitDraft,
+                    onSelectOffset: onSelectDraftOffset
+                )
+            }
+            return .idle
         case .starting:
             return .starting
         case .recording:
@@ -495,13 +731,16 @@ private struct KeyboardCanvasView: View {
         case .processing(let isPolishing):
             return .processing(isPolishing: isPolishing)
         case .success:
-            return .success(autoReturned: state.autoReturnAfterInsert)
+            return .success
         case .error(let message):
             return .error(message: message, onDismiss: onDismissError)
         }
     }
 
     var body: some View {
+        let isRecStage = deckStage == .recording
+        let gearVisible = !isRecStage
+
         VStack(spacing: 0) {
             if !state.hasFullAccess {
                 Spacer(minLength: 0)
@@ -509,13 +748,29 @@ private struct KeyboardCanvasView: View {
                     .padding(.horizontal, 16)
                 Spacer(minLength: 0)
             } else {
-                IOSKeyboardHUDStrip(content: hudContent)
-                    .padding(.top, 8)
-                    .padding(.horizontal, 14)
+                HStack(spacing: gearVisible ? 8 : 0) {
+                    IOSKeyboardHUDStrip(content: hudContent)
+                        .frame(maxWidth: .infinity)
 
-                persistentOrbRow
+                    KeyboardSettingsGearButton(isActive: state.isQuickSettingsOpen && gearVisible) {
+                        onToggleQuickSettings()
+                    }
+                    .frame(width: gearVisible ? 34 : 0)
+                    .opacity(gearVisible ? 1 : 0)
+                    .scaleEffect(gearVisible ? 1 : 0.85)
+                    .clipped()
+                    .allowsHitTesting(gearVisible)
+                }
+                .frame(height: 54)
+                .padding(.top, 6)
+                .padding(.horizontal, 14)
+                .animation(morphAnimation, value: isRecStage)
+
+                adaptiveDeckStage
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.bottom, 6)
+                    .padding(.leading, state.needsSwitchKey ? 34 : 14)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 8)
             }
         }
         .overlay(alignment: .bottomLeading) {
@@ -524,11 +779,11 @@ private struct KeyboardCanvasView: View {
                     Image(systemName: "globe")
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(.secondary)
-                        .frame(width: 32, height: 32)
+                        .frame(width: 30, height: 30)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .padding(.leading, 8)
+                .padding(.leading, 6)
                 .padding(.bottom, 6)
             }
         }
@@ -536,6 +791,9 @@ private struct KeyboardCanvasView: View {
         .onDisappear {
             repeatDeleteTask?.cancel()
             repeatDeleteTask = nil
+            joystickRepeatTask?.cancel()
+            joystickRepeatTask = nil
+            joystickActive = false
         }
     }
 
@@ -560,38 +818,146 @@ private struct KeyboardCanvasView: View {
         .buttonStyle(.plain)
     }
 
-    private var persistentOrbRow: some View {
-        HStack(spacing: 42) {
-            leftContextualButton
-            centerLargeOrb
-            rightContextualButton
+    private var adaptiveDeckStage: some View {
+        GeometryReader { geo in
+            let totalW = max(280, geo.size.width)
+            let rightW: CGFloat = {
+                switch deckStage {
+                case .idle: return 62
+                case .recording: return 64
+                case .editing: return max(110, totalW - 68 - 104 - 20)
+                }
+            }()
+            let tpW: CGFloat = {
+                switch deckStage {
+                case .idle:
+                    return min(92, max(76, ((totalW - 20) * 0.27).rounded()))
+                case .recording:
+                    return 0
+                case .editing:
+                    return 104
+                }
+            }()
+            let pcmW: CGFloat = {
+                switch deckStage {
+                case .idle:
+                    return max(150, totalW - rightW - tpW - 20)
+                case .recording:
+                    return max(200, totalW - rightW - 10)
+                case .editing:
+                    return 68
+                }
+            }()
+            let isRec = deckStage == .recording
+
+            HStack(spacing: 0) {
+                leftRecorderModule
+                    .frame(width: pcmW, height: 104)
+                    .padding(.trailing, 10)
+
+                centerTrackPointSquareModule
+                    .frame(width: tpW, height: 104)
+                    .opacity(isRec ? 0 : 1)
+                    .scaleEffect(isRec ? 0.86 : 1.0)
+                    .clipped()
+                    .allowsHitTesting(!isRec && !isBusyPhase)
+                    .padding(.trailing, isRec ? 0 : 10)
+
+                rightActionColumnModule(isRecordingStage: isRec)
+                    .frame(width: rightW, height: 104)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            .animation(morphAnimation, value: deckStage)
+        }
+        .frame(height: 104)
+    }
+
+    private var leftRecorderModule: some View {
+        Button(action: onPrimaryOrbTap) {
+            RecorderHardwarePadView(
+                mode: orbMode,
+                stage: deckStage,
+                levels: state.snapshot.audioLevels,
+                duration: state.snapshot.duration,
+                isRealtimeMode: state.mode == .realtimeWS,
+                isRealtimeConnected: state.snapshot.isRealtimeConnected
+            )
+            .opacity(isBusyPhase ? 0.90 : 1.0)
+        }
+        .buttonStyle(RecorderPadPressButtonStyle())
+        .disabled(isBusyPhase)
+    }
+
+    private var centerTrackPointSquareModule: some View {
+        TactileTrackPointKeyView(
+            joystickActive: joystickActive,
+            litUp: litDirections.up,
+            litDown: litDirections.down,
+            litLeft: litDirections.left,
+            litRight: litDirections.right,
+            domeOffset: domeOffset,
+            isDisabled: isBusyPhase
+        )
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    guard deckStage != .recording, !isBusyPhase else { return }
+                    dragTranslation = value.translation
+
+                    if !joystickActive {
+                        activateJoystickMode()
+                    }
+
+                    let dist = hypot(value.translation.width, value.translation.height)
+                    let maxR: CGFloat = 11
+                    let scale = dist > maxR ? maxR / dist : 1
+                    domeOffset = CGSize(
+                        width: value.translation.width * scale,
+                        height: value.translation.height * scale
+                    )
+                }
+                .onEnded { _ in
+                    joystickRepeatTask?.cancel()
+                    joystickRepeatTask = nil
+                    joystickActive = false
+                    domeOffset = .zero
+                    dragTranslation = .zero
+                    litDirections = (false, false, false, false)
+                }
+        )
+    }
+
+    private func rightActionColumnModule(isRecordingStage: Bool) -> some View {
+        ZStack {
+            VStack(spacing: 8) {
+                deleteKeyButton
+                returnOrCommitKeyButton
+            }
+            .opacity(isRecordingStage ? 0 : 1)
+            .scaleEffect(isRecordingStage ? 0.94 : 1.0)
+            .allowsHitTesting(!isRecordingStage)
+
+            Button(action: onCancelRecording) {
+                TactileCancelKeyView()
+            }
+            .buttonStyle(TactileKeyPressButtonStyle())
+            .opacity(isRecordingStage ? 1 : 0)
+            .scaleEffect(isRecordingStage ? 1.0 : 0.94)
+            .allowsHitTesting(isRecordingStage)
         }
     }
 
-    private var leftContextualButton: some View {
-        let showCancel = isStartingOrRecording
-        let dimmed = isBusyPhase
-
-        return EmilCircularActionButton(
-            primarySystemImage: "delete.left",
-            secondarySystemImage: "xmark",
-            showSecondary: showCancel,
-            style: .neutral,
-            dimmed: dimmed,
-            primaryOffsetX: -1
+    private var deleteKeyButton: some View {
+        TactileDeleteKeyView(
+            isDisabled: isBusyPhase,
+            isPressed: isDeleting
         )
-        .scaleEffect(isDeleting ? 0.92 : 1.0)
-        .animation(EmilMotion.pressEase, value: isDeleting)
-        .allowsHitTesting(!dimmed)
+        .allowsHitTesting(deckStage != .recording && !isBusyPhase)
         .highPriorityGesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { _ in
-                    guard !isDeleting, !dimmed else { return }
+                    guard deckStage != .recording, !isDeleting, !isBusyPhase else { return }
                     isDeleting = true
-
-                    if showCancel {
-                        return
-                    }
 
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     onDeleteBackward()
@@ -605,50 +971,61 @@ private struct KeyboardCanvasView: View {
                     }
                 }
                 .onEnded { _ in
-                    let shouldCancelTap = showCancel && isDeleting
                     isDeleting = false
                     repeatDeleteTask?.cancel()
                     repeatDeleteTask = nil
-                    if shouldCancelTap {
-                        onCancelRecording()
-                    }
                 }
         )
     }
 
-    private var rightContextualButton: some View {
-        let hideReturn = isStartingOrRecording || isBusyPhase
-
-        return Button {
-            guard !hideReturn else { return }
-            onReturn()
+    private var returnOrCommitKeyButton: some View {
+        Button {
+            guard deckStage != .recording, !isBusyPhase else { return }
+            onReturnTap()
         } label: {
-            EmilCircularActionButton(
-                primarySystemImage: "return",
-                secondarySystemImage: "return",
-                showSecondary: false,
-                style: .neutral,
-                dimmed: false
+            TactileReturnKeyView(
+                isCommitMode: !state.draftBuffer.isEmpty,
+                isDisabled: isBusyPhase
             )
         }
-        .buttonStyle(.plain)
-        .opacity(hideReturn ? 0 : 1)
-        .scaleEffect(hideReturn ? 0.86 : 1.0)
-        .allowsHitTesting(!hideReturn)
-        .animation(EmilMotion.ease, value: hideReturn)
+        .buttonStyle(TactileKeyPressButtonStyle())
+        .disabled(deckStage == .recording || isBusyPhase)
     }
 
-    private var centerLargeOrb: some View {
-        Button(action: onPrimaryOrbTap) {
-            EmilLargeOrbView(
-                orbSize: 84,
-                mode: orbMode,
-                levels: state.snapshot.audioLevels,
-                isPressed: false
-            )
-            .opacity(isBusyPhase ? 0.88 : 1.0)
+    private func activateJoystickMode() {
+        guard !joystickActive else { return }
+        joystickActive = true
+        onTrackPointActivate()
+
+        joystickRepeatTask?.cancel()
+        joystickRepeatTask = Task { @MainActor in
+            while !Task.isCancelled {
+                let absX = abs(dragTranslation.width)
+                let absY = abs(dragTranslation.height)
+                let mag = max(absX, absY)
+
+                guard mag >= 6 else {
+                    litDirections = (false, false, false, false)
+                    try? await Task.sleep(for: .milliseconds(55))
+                    continue
+                }
+
+                let dy: Int = (absY >= absX * 0.75 && absY >= 6) ? (dragTranslation.height < 0 ? -1 : 1) : 0
+                let dx: Int = (absX >= absY * 0.75 && absX >= 6) ? (dragTranslation.width < 0 ? -1 : 1) : 0
+                litDirections = (dy < 0, dy > 0, dx < 0, dx > 0)
+
+                let delayMs: Int
+                if mag > 34 {
+                    delayMs = 65
+                } else if mag > 18 {
+                    delayMs = 120
+                } else {
+                    delayMs = 200
+                }
+
+                onTrackPointStep(dx, dy)
+                try? await Task.sleep(for: .milliseconds(delayMs))
+            }
         }
-        .buttonStyle(EmilOrbPressButtonStyle())
-        .disabled(isBusyPhase)
     }
 }
