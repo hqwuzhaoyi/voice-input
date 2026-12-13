@@ -4,3 +4,5 @@ VoiceInput.xcodeproj/
 *.xcuserdata
 default.profraw
 .DS_Store
+__pycache__/
+*.pyc
