@@ -53,7 +53,7 @@ final class AppCoordinatorTests: XCTestCase {
         let deps = MockDependencies()
         var settings = AppSettings.default
         settings.transcriptionMode = .realtimeWS
-        settings.realtimeModel = "gpt-realtime-2.1-mini"
+        settings.realtimeModel = "gpt-4o-transcribe"
         settings.enableLLMRewrite = true
         deps.settingsStore.stored = settings
 

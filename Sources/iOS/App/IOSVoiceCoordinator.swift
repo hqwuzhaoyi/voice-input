@@ -390,7 +390,9 @@ final class IOSVoiceCoordinator {
         }
         guard case .recording = state else { return }
         let activeMode = settings.transcriptionMode
-        let sttModel = activeMode == .realtimeWS ? settings.realtimeModel : settings.sttModel
+        let sttModel = activeMode == .realtimeWS
+            ? RealtimeTranscriptionClient.resolvedTranscriptionModel(from: settings.realtimeModel)
+            : settings.sttModel
 
         fireImpactHaptic(.light)
         state = .transcribing
@@ -580,7 +582,8 @@ final class IOSVoiceCoordinator {
                 isRealtimeConnected = false
 
                 if !resolved.isEmpty {
-                    return (resolved, "realtime", .realtimeWS, settings.realtimeModel)
+                    let effectiveRealtimeModel = RealtimeTranscriptionClient.resolvedTranscriptionModel(from: settings.realtimeModel)
+                    return (resolved, "realtime", .realtimeWS, effectiveRealtimeModel)
                 }
                 if !settings.realtimeFallbackToHTTP {
                     throw VoiceInputError.emptyTranscript

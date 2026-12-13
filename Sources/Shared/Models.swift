@@ -201,7 +201,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         gatewayBaseURL: String = "http://127.0.0.1:8091",
         sttModel: String = "whisper-1",
         transcriptionMode: TranscriptionMode = .batchHTTP,
-        realtimeModel: String = "gpt-realtime-2.1-mini",
+        realtimeModel: String = "gpt-4o-transcribe",
         realtimeFallbackToHTTP: Bool = true,
         language: SpeechLanguage = .auto,
         customVocabulary: [String] = [],
@@ -276,7 +276,13 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.gatewayBaseURL = try container.decodeIfPresent(String.self, forKey: .gatewayBaseURL) ?? defaults.gatewayBaseURL
         self.sttModel = try container.decodeIfPresent(String.self, forKey: .sttModel) ?? defaults.sttModel
         self.transcriptionMode = try container.decodeIfPresent(TranscriptionMode.self, forKey: .transcriptionMode) ?? defaults.transcriptionMode
-        self.realtimeModel = try container.decodeIfPresent(String.self, forKey: .realtimeModel) ?? defaults.realtimeModel
+        let decodedRealtimeModel = try container.decodeIfPresent(String.self, forKey: .realtimeModel) ?? defaults.realtimeModel
+        let cleanedRealtimeModel = decodedRealtimeModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanedRealtimeModel.isEmpty || cleanedRealtimeModel.lowercased().hasPrefix("gpt-realtime") {
+            self.realtimeModel = defaults.realtimeModel
+        } else {
+            self.realtimeModel = cleanedRealtimeModel
+        }
         self.realtimeFallbackToHTTP = try container.decodeIfPresent(Bool.self, forKey: .realtimeFallbackToHTTP) ?? defaults.realtimeFallbackToHTTP
         self.language = try container.decodeIfPresent(SpeechLanguage.self, forKey: .language) ?? defaults.language
         self.customVocabulary = try container.decodeIfPresent([String].self, forKey: .customVocabulary) ?? defaults.customVocabulary

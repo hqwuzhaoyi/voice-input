@@ -366,7 +366,9 @@ final class AppCoordinator {
     private func finishRecordingAndDeliver() async {
         guard case .recording = hudState else { return }
         let activeMode = settings.transcriptionMode
-        let sttModel = activeMode == .realtimeWS ? settings.realtimeModel : settings.sttModel
+        let sttModel = activeMode == .realtimeWS
+            ? RealtimeTranscriptionClient.resolvedTranscriptionModel(from: settings.realtimeModel)
+            : settings.sttModel
 
         hudState = .transcribing
         if settings.playSoundEffects { onSoundStop?() }

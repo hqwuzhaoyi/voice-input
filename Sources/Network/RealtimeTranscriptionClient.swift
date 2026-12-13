@@ -1,15 +1,28 @@
 import Foundation
 
-/// Factory/client for opening `GET /v1/realtime` streaming transcription sessions.
+/// Factory/client for opening `GET /v1/realtime?intent=transcription` streaming transcription sessions.
 final class RealtimeTranscriptionClient: RealtimeTranscriptionClientProtocol, Sendable {
+    static let defaultTranscriptionModel = "gpt-4o-transcribe"
+
     private let session: URLSession
 
     init(session: URLSession = .shared) {
         self.session = session
     }
 
-    /// Converts an HTTP/HTTPS gateway base URL into a `ws://` or `wss://` Realtime endpoint URL.
-    static func buildWebSocketURL(baseURL rawBaseURL: String, model: String) throws -> URL {
+    /// Resolves configured Realtime model IDs into a pure transcription model,
+    /// migrating legacy conversational `gpt-realtime-*` presets to `gpt-4o-transcribe`.
+    static func resolvedTranscriptionModel(from raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.lowercased().hasPrefix("gpt-realtime") else {
+            return defaultTranscriptionModel
+        }
+        return trimmed
+    }
+
+    /// Converts an HTTP/HTTPS gateway base URL into a `ws://` or `wss://` Realtime transcription endpoint URL.
+    static func buildWebSocketURL(baseURL rawBaseURL: String, model: String = defaultTranscriptionModel) throws -> URL {
         let trimmed = rawBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               var components = URLComponents(string: trimmed),
@@ -40,10 +53,7 @@ final class RealtimeTranscriptionClient: RealtimeTranscriptionClientProtocol, Se
         }
         components.path = "\(path)/v1/realtime"
         components.fragment = nil
-
-        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedModel = trimmedModel.isEmpty ? "gpt-realtime-2.1-mini" : trimmedModel
-        components.queryItems = [URLQueryItem(name: "model", value: resolvedModel)]
+        components.queryItems = [URLQueryItem(name: "intent", value: "transcription")]
 
         guard let url = components.url else {
             throw VoiceInputError.invalidGatewayURL(rawBaseURL)
@@ -74,9 +84,9 @@ final class RealtimeTranscriptionClient: RealtimeTranscriptionClientProtocol, Se
 
 // MARK: - Realtime Event Parser & Accumulator (Testable Pure State)
 
-/// Pure state machine that parses OpenAI Realtime (GA & Beta) JSON events,
-/// tracks uncommitted PCM byte count, joins multi-segment transcripts, and
-/// produces `RealtimeTranscriptEvent` outputs + protocol actions.
+/// Pure state machine that parses OpenAI Realtime transcription (GA & Beta) JSON events,
+/// tracks uncommitted PCM byte count and pending committed `item_id`s, preserves segment order,
+/// and produces `RealtimeTranscriptEvent` outputs + protocol actions.
 struct RealtimeTranscriptAccumulator: Sendable {
     enum Action: Equatable, Sendable {
         case emit(RealtimeTranscriptEvent)
@@ -85,10 +95,16 @@ struct RealtimeTranscriptAccumulator: Sendable {
         case failFinalize(String)
     }
 
+    private(set) var itemOrder: [String] = []
+    private(set) var partialTextByItem: [String: String] = [:]
+    private(set) var completedTextByItem: [String: String] = [:]
+    private(set) var pendingItemIDs: Set<String> = []
+    private(set) var pendingAnonymousCommits: Int = 0
+    private(set) var awaitingManualCommit: Bool = false
+
     private(set) var committedSegments: [String] = []
     private(set) var currentSegment: String = ""
     private(set) var uncommittedBytes: Int = 0
-    private(set) var hasActiveResponse: Bool = false
     private(set) var isFinalizing: Bool = false
     private(set) var useLegacySchema: Bool = false
     private(set) var didRetryLegacySchema: Bool = false
@@ -98,15 +114,23 @@ struct RealtimeTranscriptAccumulator: Sendable {
         uncommittedBytes += byteCount
     }
 
-    mutating func beginFinalizing() -> (shouldCommit: Bool, shouldWaitForResponse: Bool, useLegacySchema: Bool) {
+    mutating func beginFinalizing() -> (shouldCommit: Bool, shouldWaitForTranscription: Bool, useLegacySchema: Bool) {
         isFinalizing = true
         let shouldCommit = uncommittedBytes >= 4_800
-        let shouldWaitForResponse = shouldCommit || hasActiveResponse
-        return (shouldCommit, shouldWaitForResponse, useLegacySchema)
+        awaitingManualCommit = shouldCommit
+        let shouldWait = shouldCommit || !pendingItemIDs.isEmpty || pendingAnonymousCommits > 0 || !currentSegment.isEmpty
+        return (shouldCommit, shouldWait, useLegacySchema)
     }
 
     var fullJoinedText: String {
-        Self.join(committedSegments: committedSegments, currentSegment: currentSegment)
+        if !itemOrder.isEmpty {
+            let orderedSegments = itemOrder.compactMap { itemID -> String? in
+                let text = completedTextByItem[itemID] ?? partialTextByItem[itemID] ?? ""
+                return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
+            }
+            return Self.join(committedSegments: orderedSegments + committedSegments, currentSegment: currentSegment)
+        }
+        return Self.join(committedSegments: committedSegments, currentSegment: currentSegment)
     }
 
     mutating func processEventData(_ data: Data) -> [Action] {
@@ -117,56 +141,95 @@ struct RealtimeTranscriptAccumulator: Sendable {
         }
 
         switch type {
-        case "session.created", "session.updated":
+        case "session.created",
+             "session.updated",
+             "transcription_session.created",
+             "transcription_session.updated":
             return [.emit(.connected)]
 
         case "input_audio_buffer.committed":
             uncommittedBytes = 0
-            return []
-
-        case "response.created":
-            hasActiveResponse = true
-            return []
-
-        case "response.output_text.delta",
-             "response.text.delta",
-             "conversation.item.input_audio_transcription.delta":
-            if type == "response.output_text.delta" || type == "response.text.delta" {
-                hasActiveResponse = true
+            awaitingManualCommit = false
+            if let itemID = object["item_id"] as? String, !itemID.isEmpty {
+                registerItemIDIfNeeded(itemID)
+                if completedTextByItem[itemID] == nil {
+                    pendingItemIDs.insert(itemID)
+                }
+            } else {
+                pendingAnonymousCommits += 1
             }
+            return []
+
+        case "conversation.item.input_audio_transcription.delta":
             guard let delta = object["delta"] as? String, !delta.isEmpty else {
                 return []
             }
-            currentSegment += delta
+            if let itemID = object["item_id"] as? String, !itemID.isEmpty {
+                registerItemIDIfNeeded(itemID)
+                partialTextByItem[itemID, default: ""] += delta
+            } else {
+                currentSegment += delta
+            }
             return [
                 .emit(.delta(delta)),
                 .emit(.partialReplace(fullJoinedText))
             ]
 
-        case "response.output_text.done",
-             "response.text.done":
-            hasActiveResponse = false
-            let authoritativeText = (object["text"] as? String)
-            return finalizeCurrentSegment(authoritativeText: authoritativeText)
-
         case "conversation.item.input_audio_transcription.completed":
-            let authoritativeText = (object["transcript"] as? String)
-            return finalizeCurrentSegment(authoritativeText: authoritativeText)
-
-        case "response.done":
-            hasActiveResponse = false
-            if !currentSegment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                committedSegments.append(currentSegment)
+            let transcript = object["transcript"] as? String
+            if let itemID = object["item_id"] as? String, !itemID.isEmpty {
+                registerItemIDIfNeeded(itemID)
+                let chosen: String
+                if let transcript, !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    chosen = transcript
+                } else {
+                    chosen = partialTextByItem[itemID] ?? ""
+                }
+                completedTextByItem[itemID] = chosen
+                partialTextByItem.removeValue(forKey: itemID)
+                pendingItemIDs.remove(itemID)
+            } else {
+                pendingAnonymousCommits = max(0, pendingAnonymousCommits - 1)
+                let chosen: String
+                if let transcript, !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    chosen = transcript
+                } else {
+                    chosen = currentSegment
+                }
                 currentSegment = ""
+                if !chosen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    committedSegments.append(chosen)
+                }
             }
-            var actions: [Action] = []
-            if !fullJoinedText.isEmpty {
-                actions.append(.emit(.partialReplace(fullJoinedText)))
-            }
-            if isFinalizing {
+
+            var actions: [Action] = [.emit(.partialReplace(fullJoinedText))]
+            if isFinalizing && !awaitingManualCommit && pendingItemIDs.isEmpty && pendingAnonymousCommits == 0 {
                 actions.append(.resolveFinalize)
             }
             return actions
+
+        case "conversation.item.input_audio_transcription.failed":
+            let errorDict = object["error"] as? [String: Any]
+            let rawMsg = ((errorDict?["message"] as? String) ?? "Realtime 转写失败")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayMessage = rawMsg.isEmpty ? "Realtime 转写失败" : rawMsg
+
+            if let itemID = object["item_id"] as? String, !itemID.isEmpty {
+                pendingItemIDs.remove(itemID)
+            } else {
+                pendingAnonymousCommits = max(0, pendingAnonymousCommits - 1)
+            }
+
+            if isFinalizing {
+                if !awaitingManualCommit && pendingItemIDs.isEmpty && pendingAnonymousCommits == 0 {
+                    if !fullJoinedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        return [.resolveFinalize]
+                    }
+                    return [.emit(.error(displayMessage)), .failFinalize(displayMessage)]
+                }
+                return []
+            }
+            return [.emit(.error(displayMessage))]
 
         case "error":
             return handleServerError(object)
@@ -176,19 +239,10 @@ struct RealtimeTranscriptAccumulator: Sendable {
         }
     }
 
-    private mutating func finalizeCurrentSegment(authoritativeText: String?) -> [Action] {
-        let chosen: String
-        if let authoritativeText, !authoritativeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            chosen = authoritativeText
-        } else {
-            chosen = currentSegment
+    private mutating func registerItemIDIfNeeded(_ itemID: String) {
+        if !itemOrder.contains(itemID) {
+            itemOrder.append(itemID)
         }
-        currentSegment = ""
-
-        if !chosen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            committedSegments.append(chosen)
-        }
-        return [.emit(.partialReplace(fullJoinedText))]
     }
 
     private mutating func handleServerError(_ object: [String: Any]) -> [Action] {
@@ -200,19 +254,14 @@ struct RealtimeTranscriptAccumulator: Sendable {
 
         // Benign commit-empty race during finalize when VAD already committed the buffer.
         if isFinalizing && (code == "input_audio_buffer_commit_empty" || message.localizedCaseInsensitiveContains("buffer too small")) {
-            if !hasActiveResponse && currentSegment.isEmpty {
+            awaitingManualCommit = false
+            if pendingItemIDs.isEmpty && pendingAnonymousCommits == 0 {
                 return [.resolveFinalize]
             }
             return []
         }
 
-        // Benign active-response overlap during finalize.
-        if isFinalizing && code == "conversation_already_has_active_response" {
-            hasActiveResponse = true
-            return []
-        }
-
-        // Initial GA session.update schema rejection -> fall back to legacy/beta schema.
+        // Initial GA session.update schema rejection -> fall back to legacy transcription_session.update schema.
         if !useLegacySchema && !didRetryLegacySchema && Self.isGASchemaRejection(code: code, param: param, message: message) {
             useLegacySchema = true
             didRetryLegacySchema = true
@@ -232,7 +281,7 @@ struct RealtimeTranscriptAccumulator: Sendable {
         let lowerMessage = message.lowercased()
         let lowerCode = code.lowercased()
 
-        let gaFields = ["session.type", "output_modalities", "audio.input", "session.audio"]
+        let gaFields = ["session.type", "audio.input", "session.audio"]
         if gaFields.contains(where: { lowerParam.contains($0) || lowerMessage.contains($0) }) {
             return true
         }
@@ -347,9 +396,6 @@ final class RealtimeTranscriptionSession: RealtimeTranscriptionSessionProtocol, 
             do {
                 let commitPayload = try Self.buildJSONString(["type": "input_audio_buffer.commit"])
                 try await webSocketTask.send(.string(commitPayload))
-
-                let responseCreatePayload = try Self.buildResponseCreateJSON(legacySchema: plan.useLegacySchema)
-                try await webSocketTask.send(.string(responseCreatePayload))
             } catch is CancellationError {
                 await cleanupTransport()
                 throw CancellationError()
@@ -360,7 +406,7 @@ final class RealtimeTranscriptionSession: RealtimeTranscriptionSessionProtocol, 
         }
 
         var finalizeErrorMessage: String?
-        if plan.shouldWaitForResponse {
+        if plan.shouldWaitForTranscription {
             do {
                 try await waitForResponseCompletionWithTimeout(seconds: 8)
             } catch let error as VoiceInputError {
@@ -489,73 +535,51 @@ final class RealtimeTranscriptionSession: RealtimeTranscriptionSessionProtocol, 
 
     // MARK: - JSON Payloads
 
-    static func buildDictationInstructions(settings: AppSettings) -> String {
-        var lines: [String] = [
-            "You are a strict verbatim speech-to-text transcription engine.",
-            "Transcribe the user's audio accurately with natural punctuation, preserving the original wording and mixed-language technical terms.",
-            "NEVER answer questions, NEVER add commentary, and NEVER reply conversationally. Output ONLY the transcribed text."
+    static func buildSessionUpdateJSON(settings: AppSettings, legacySchema: Bool) throws -> String {
+        let model = RealtimeTranscriptionClient.resolvedTranscriptionModel(from: settings.realtimeModel)
+        var transcriptionConfig: [String: Any] = [
+            "model": model
+        ]
+        if let lang = settings.language.sttParameter {
+            transcriptionConfig["language"] = lang
+        }
+        if let sttPrompt = settings.effectiveSTTPrompt {
+            transcriptionConfig["prompt"] = sttPrompt
+        }
+
+        let turnDetection: [String: Any] = [
+            "type": "server_vad",
+            "threshold": 0.5,
+            "prefix_padding_ms": 300,
+            "silence_duration_ms": 450
         ]
 
-        switch settings.language {
-        case .auto:
-            lines.append("Detect the spoken language automatically (including mixed Chinese/English).")
-        case .zh:
-            lines.append("Primary spoken language: Simplified Chinese (zh). Use natural Chinese punctuation.")
-        case .en:
-            lines.append("Primary spoken language: English (en). Use natural English capitalization and punctuation.")
-        case .ja:
-            lines.append("Primary spoken language: Japanese (ja). Use natural Japanese punctuation.")
-        }
-
-        if let sttPrompt = settings.effectiveSTTPrompt {
-            lines.append("Vocabulary and context hints:\n\(sttPrompt)")
-        }
-
-        return lines.joined(separator: "\n")
-    }
-
-    static func buildSessionUpdateJSON(settings: AppSettings, legacySchema: Bool) throws -> String {
-        let instructions = buildDictationInstructions(settings: settings)
-        let sessionDict: [String: Any]
-
         if legacySchema {
-            sessionDict = [
-                "modalities": ["text"],
-                "input_audio_format": "pcm16",
-                "instructions": instructions,
-                "turn_detection": [
-                    "type": "server_vad",
-                    "silence_duration_ms": 450,
-                    "create_response": true
+            return try buildJSONString([
+                "type": "transcription_session.update",
+                "session": [
+                    "input_audio_format": "pcm16",
+                    "input_audio_transcription": transcriptionConfig,
+                    "turn_detection": turnDetection
                 ]
-            ]
-        } else {
-            sessionDict = [
-                "type": "realtime",
-                "output_modalities": ["text"],
-                "instructions": instructions,
+            ])
+        }
+
+        return try buildJSONString([
+            "type": "session.update",
+            "session": [
+                "type": "transcription",
                 "audio": [
                     "input": [
                         "format": [
                             "type": "audio/pcm",
                             "rate": 24_000
                         ],
-                        "turn_detection": [
-                            "type": "server_vad",
-                            "threshold": 0.5,
-                            "prefix_padding_ms": 300,
-                            "silence_duration_ms": 450,
-                            "create_response": true,
-                            "interrupt_response": false
-                        ]
+                        "transcription": transcriptionConfig,
+                        "turn_detection": turnDetection
                     ]
                 ]
             ]
-        }
-
-        return try buildJSONString([
-            "type": "session.update",
-            "session": sessionDict
         ])
     }
 
@@ -563,16 +587,6 @@ final class RealtimeTranscriptionSession: RealtimeTranscriptionSessionProtocol, 
         try buildJSONString([
             "type": "input_audio_buffer.append",
             "audio": pcm16Data.base64EncodedString()
-        ])
-    }
-
-    static func buildResponseCreateJSON(legacySchema: Bool) throws -> String {
-        let responseConfig: [String: Any] = legacySchema
-            ? ["modalities": ["text"]]
-            : ["output_modalities": ["text"]]
-        return try buildJSONString([
-            "type": "response.create",
-            "response": responseConfig
         ])
     }
 
@@ -615,7 +629,7 @@ private actor RealtimeSessionState {
         accumulator.recordAppendedAudio(byteCount: byteCount)
     }
 
-    func beginFinalizing() -> (shouldCommit: Bool, shouldWaitForResponse: Bool, useLegacySchema: Bool) {
+    func beginFinalizing() -> (shouldCommit: Bool, shouldWaitForTranscription: Bool, useLegacySchema: Bool) {
         accumulator.beginFinalizing()
     }
 

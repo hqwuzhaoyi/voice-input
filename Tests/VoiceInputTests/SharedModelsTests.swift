@@ -7,7 +7,7 @@ final class SharedModelsTests: XCTestCase {
         XCTAssertEqual(settings.gatewayBaseURL, "http://127.0.0.1:8091")
         XCTAssertEqual(settings.sttModel, "whisper-1")
         XCTAssertEqual(settings.transcriptionMode, .batchHTTP)
-        XCTAssertEqual(settings.realtimeModel, "gpt-realtime-2.1-mini")
+        XCTAssertEqual(settings.realtimeModel, "gpt-4o-transcribe")
         XCTAssertTrue(settings.realtimeFallbackToHTTP)
         XCTAssertEqual(settings.language, .auto)
         XCTAssertNil(settings.language.sttParameter)
@@ -46,7 +46,7 @@ final class SharedModelsTests: XCTestCase {
     func testAppSettingsCodableRoundTripAndPartialDecode() throws {
         var settings = AppSettings.default
         settings.transcriptionMode = .realtimeWS
-        settings.realtimeModel = "gpt-realtime-2.1"
+        settings.realtimeModel = "gpt-4o-mini-transcribe"
         settings.realtimeFallbackToHTTP = false
         settings.language = .zh
         settings.fallbackShortcut = .keyCombo(keyCode: 49, modifiers: 524288, displayLabel: "⌥Space")
@@ -68,7 +68,7 @@ final class SharedModelsTests: XCTestCase {
         let decoded = try JSONDecoder().decode(AppSettings.self, from: encoded)
         XCTAssertEqual(decoded, settings)
         XCTAssertEqual(decoded.transcriptionMode, .realtimeWS)
-        XCTAssertEqual(decoded.realtimeModel, "gpt-realtime-2.1")
+        XCTAssertEqual(decoded.realtimeModel, "gpt-4o-mini-transcribe")
         XCTAssertFalse(decoded.realtimeFallbackToHTTP)
         XCTAssertEqual(decoded.effectiveLLMSystemPrompt, "保持技术名词英文原样。")
         XCTAssertTrue(decoded.airbandEnabled)
@@ -82,7 +82,7 @@ final class SharedModelsTests: XCTestCase {
         XCTAssertEqual(partialDecoded.gatewayBaseURL, "http://100.64.0.1:8091")
         XCTAssertEqual(partialDecoded.sttModel, "whisper-1")
         XCTAssertEqual(partialDecoded.transcriptionMode, .batchHTTP)
-        XCTAssertEqual(partialDecoded.realtimeModel, "gpt-realtime-2.1-mini")
+        XCTAssertEqual(partialDecoded.realtimeModel, "gpt-4o-transcribe")
         XCTAssertTrue(partialDecoded.realtimeFallbackToHTTP)
         XCTAssertTrue(partialDecoded.enableFnHoldToTalk)
         XCTAssertTrue(partialDecoded.autoPauseMediaWhileRecording)
@@ -90,6 +90,11 @@ final class SharedModelsTests: XCTestCase {
         XCTAssertTrue(partialDecoded.airbandAutoEnableOnConnect)
         XCTAssertTrue(partialDecoded.airbandPrewarmMic)
         XCTAssertEqual(partialDecoded.airbandIdleTimeout, .tenMinutes)
+
+        // Legacy conversational realtimeModel values migrate automatically to pure transcription model
+        let legacyRealtimeData = Data(#"{"realtimeModel":"gpt-realtime-2.1-mini"}"#.utf8)
+        let migratedDecoded = try JSONDecoder().decode(AppSettings.self, from: legacyRealtimeData)
+        XCTAssertEqual(migratedDecoded.realtimeModel, "gpt-4o-transcribe")
     }
 
     func testTranscriptEntryCodableAndHUDStates() throws {

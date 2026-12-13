@@ -13,10 +13,9 @@ struct IOSSettingsView: View {
     ]
 
     private static let realtimePresets = [
-        "gpt-realtime-2.1-mini",
-        "gpt-realtime-2.1",
-        "gpt-realtime",
-        "gpt-4o-transcribe"
+        "gpt-4o-transcribe",
+        "gpt-4o-mini-transcribe",
+        "whisper-1"
     ]
 
     var body: some View {

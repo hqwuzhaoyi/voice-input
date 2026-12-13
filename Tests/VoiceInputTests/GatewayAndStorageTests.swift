@@ -184,20 +184,20 @@ final class GatewayAndStorageTests: XCTestCase {
 
     func testRealtimeWebSocketURLBuilder() throws {
         XCTAssertEqual(
-            try RealtimeTranscriptionClient.buildWebSocketURL(baseURL: "http://127.0.0.1:8091", model: "gpt-realtime-2.1-mini").absoluteString,
-            "ws://127.0.0.1:8091/v1/realtime?model=gpt-realtime-2.1-mini"
+            try RealtimeTranscriptionClient.buildWebSocketURL(baseURL: "http://127.0.0.1:8091").absoluteString,
+            "ws://127.0.0.1:8091/v1/realtime?intent=transcription"
         )
         XCTAssertEqual(
-            try RealtimeTranscriptionClient.buildWebSocketURL(baseURL: "https://api.openai.com/", model: "gpt-realtime").absoluteString,
-            "wss://api.openai.com/v1/realtime?model=gpt-realtime"
+            try RealtimeTranscriptionClient.buildWebSocketURL(baseURL: "https://api.openai.com/", model: "gpt-4o-transcribe").absoluteString,
+            "wss://api.openai.com/v1/realtime?intent=transcription"
         )
         XCTAssertEqual(
-            try RealtimeTranscriptionClient.buildWebSocketURL(baseURL: "https://proxy.example.com/openai/v1/", model: "gpt-realtime 2.1").absoluteString,
-            "wss://proxy.example.com/openai/v1/realtime?model=gpt-realtime%202.1"
+            try RealtimeTranscriptionClient.buildWebSocketURL(baseURL: "https://proxy.example.com/openai/v1/", model: "gpt-4o-mini-transcribe").absoluteString,
+            "wss://proxy.example.com/openai/v1/realtime?intent=transcription"
         )
         XCTAssertEqual(
-            try RealtimeTranscriptionClient.buildWebSocketURL(baseURL: "http://127.0.0.1:8091/v1", model: "gpt-realtime-2.1-mini").absoluteString,
-            "ws://127.0.0.1:8091/v1/realtime?model=gpt-realtime-2.1-mini"
+            try RealtimeTranscriptionClient.buildWebSocketURL(baseURL: "http://127.0.0.1:8091/v1").absoluteString,
+            "ws://127.0.0.1:8091/v1/realtime?intent=transcription"
         )
 
         XCTAssertThrowsError(
@@ -210,39 +210,41 @@ final class GatewayAndStorageTests: XCTestCase {
     func testRealtimeEventAccumulatorGAAndBetaAndMultiSegment() throws {
         var accumulator = RealtimeTranscriptAccumulator()
 
-        // session.created -> .connected
-        let createdActions = accumulator.processEventData(Data(#"{"type":"session.created"}"#.utf8))
+        // transcription_session.created / session.updated -> .connected
+        let createdActions = accumulator.processEventData(Data(#"{"type":"transcription_session.created"}"#.utf8))
         XCTAssertEqual(createdActions, [.emit(.connected)])
 
-        // Track uncommitted bytes & reset on input_audio_buffer.committed
+        // Track uncommitted bytes & pending committed items (item_1, item_2)
         accumulator.recordAppendedAudio(byteCount: 4_800)
         XCTAssertEqual(accumulator.uncommittedBytes, 4_800)
-        _ = accumulator.processEventData(Data(#"{"type":"input_audio_buffer.committed"}"#.utf8))
+        _ = accumulator.processEventData(Data(#"{"type":"input_audio_buffer.committed","item_id":"item_1"}"#.utf8))
         XCTAssertEqual(accumulator.uncommittedBytes, 0)
+        XCTAssertEqual(accumulator.pendingItemIDs, ["item_1"])
 
-        // Segment 1: GA response.output_text.delta + response.output_text.done
-        let d1 = accumulator.processEventData(Data(#"{"type":"response.output_text.delta","delta":"Hello"}"#.utf8))
+        _ = accumulator.processEventData(Data(#"{"type":"input_audio_buffer.committed","item_id":"item_2"}"#.utf8))
+        XCTAssertEqual(accumulator.pendingItemIDs, ["item_1", "item_2"])
+
+        // Deltas arrive and out-of-order completion still preserves item_1 before item_2
+        let d1 = accumulator.processEventData(Data(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_1","delta":"Hello"}"#.utf8))
         XCTAssertEqual(d1, [.emit(.delta("Hello")), .emit(.partialReplace("Hello"))])
-        let done1 = accumulator.processEventData(Data(#"{"type":"response.output_text.done","text":"Hello"}"#.utf8))
-        XCTAssertEqual(done1, [.emit(.partialReplace("Hello"))])
-
-        // Segment 2: Beta response.text.delta + response.text.done
-        let d2 = accumulator.processEventData(Data(#"{"type":"response.text.delta","delta":"world"}"#.utf8))
+        let d2 = accumulator.processEventData(Data(#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_2","delta":"world"}"#.utf8))
         XCTAssertEqual(d2, [.emit(.delta("world")), .emit(.partialReplace("Hello world"))])
-        let done2 = accumulator.processEventData(Data(#"{"type":"response.text.done","text":"world."}"#.utf8))
-        XCTAssertEqual(done2, [.emit(.partialReplace("Hello world."))])
 
-        // Segment 3: conversation.item.input_audio_transcription.delta + completed
-        let d3 = accumulator.processEventData(Data(#"{"type":"conversation.item.input_audio_transcription.delta","delta":"测试"}"#.utf8))
-        XCTAssertEqual(d3, [.emit(.delta("测试")), .emit(.partialReplace("Hello world.测试"))])
-        let done3 = accumulator.processEventData(Data(#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"测试完成。"}"#.utf8))
-        XCTAssertEqual(done3, [.emit(.partialReplace("Hello world.测试完成。"))])
-
-        // Finalize with < 4800 uncommitted bytes + benign commit_empty tolerance
+        // Begin finalizing while item_1 and item_2 are still pending and tail audio < 4800
         accumulator.recordAppendedAudio(byteCount: 1_200)
         let smallPlan = accumulator.beginFinalizing()
         XCTAssertFalse(smallPlan.shouldCommit)
+        XCTAssertTrue(smallPlan.shouldWaitForTranscription)
 
+        // item_2 completes first -> stays in order after item_1, does not resolve yet because item_1 is still pending
+        let done2 = accumulator.processEventData(Data(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_2","transcript":"world."}"#.utf8))
+        XCTAssertEqual(done2, [.emit(.partialReplace("Hello world."))])
+
+        // item_1 completes -> resolves finalize now that all pending items finished
+        let done1 = accumulator.processEventData(Data(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_1","transcript":"Hello,"}"#.utf8))
+        XCTAssertEqual(done1, [.emit(.partialReplace("Hello, world.")), .resolveFinalize])
+
+        // Benign commit_empty when nothing is pending also resolves cleanly
         let benignActions = accumulator.processEventData(
             Data(#"{"type":"error","error":{"code":"input_audio_buffer_commit_empty","message":"buffer too small"}}"#.utf8)
         )
@@ -252,44 +254,65 @@ final class GatewayAndStorageTests: XCTestCase {
     func testRealtimeAccumulatorLegacyFallbackAndFatalError() {
         var accumulator = RealtimeTranscriptAccumulator()
 
-        // GA schema rejection triggers legacy fallback
+        // GA schema rejection triggers legacy transcription_session.update fallback
         let fallbackActions = accumulator.processEventData(
             Data(#"{"type":"error","error":{"type":"invalid_request_error","code":"unknown_parameter","param":"session.type","message":"Unknown parameter: 'session.type'."}}"#.utf8)
         )
         XCTAssertEqual(fallbackActions, [.retryWithLegacySchema])
         XCTAssertTrue(accumulator.useLegacySchema)
 
-        // After fallback, another unrelated error during finalize emits error and fails finalize
+        // Commit item then append trailing 9600 bytes, then fail its transcription during finalize
+        _ = accumulator.processEventData(Data(#"{"type":"input_audio_buffer.committed","item_id":"item_fail"}"#.utf8))
         accumulator.recordAppendedAudio(byteCount: 9_600)
         let plan = accumulator.beginFinalizing()
         XCTAssertTrue(plan.shouldCommit)
+        XCTAssertTrue(plan.shouldWaitForTranscription)
         XCTAssertTrue(plan.useLegacySchema)
 
-        let fatalActions = accumulator.processEventData(
+        _ = accumulator.processEventData(Data(#"{"type":"input_audio_buffer.committed","item_id":"item_tail"}"#.utf8))
+        let partialFail = accumulator.processEventData(
+            Data(#"{"type":"conversation.item.input_audio_transcription.failed","item_id":"item_fail","error":{"message":"audio corrupt"}}"#.utf8)
+        )
+        XCTAssertEqual(partialFail, [])
+
+        let finalFail = accumulator.processEventData(
             Data(#"{"type":"error","error":{"code":"server_error","message":"upstream dropped"}}"#.utf8)
         )
-        XCTAssertEqual(fatalActions, [.emit(.error("upstream dropped")), .failFinalize("upstream dropped")])
+        XCTAssertEqual(finalFail, [.emit(.error("upstream dropped")), .failFinalize("upstream dropped")])
     }
 
     func testRealtimeSessionUpdateJSONPayloads() throws {
         var settings = AppSettings.default
         settings.language = .zh
         settings.customVocabulary = ["voice-gateway"]
+        settings.realtimeModel = "gpt-realtime-2.1-mini"
 
         let gaJSON = try RealtimeTranscriptionSession.buildSessionUpdateJSON(settings: settings, legacySchema: false)
         let gaObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(gaJSON.utf8)) as? [String: Any])
         XCTAssertEqual(gaObj["type"] as? String, "session.update")
         let gaSession = try XCTUnwrap(gaObj["session"] as? [String: Any])
-        XCTAssertEqual(gaSession["type"] as? String, "realtime")
-        XCTAssertEqual(gaSession["output_modalities"] as? [String], ["text"])
-        let gaInstructions = try XCTUnwrap(gaSession["instructions"] as? String)
-        XCTAssertTrue(gaInstructions.contains("voice-gateway"))
+        XCTAssertEqual(gaSession["type"] as? String, "transcription")
+        XCTAssertNil(gaSession["output_modalities"])
+        XCTAssertNil(gaSession["instructions"])
+
+        let gaAudio = try XCTUnwrap(gaSession["audio"] as? [String: Any])
+        let gaInput = try XCTUnwrap(gaAudio["input"] as? [String: Any])
+        let gaTranscription = try XCTUnwrap(gaInput["transcription"] as? [String: Any])
+        XCTAssertEqual(gaTranscription["model"] as? String, "gpt-4o-transcribe")
+        XCTAssertEqual(gaTranscription["language"] as? String, "zh")
+        let gaPrompt = try XCTUnwrap(gaTranscription["prompt"] as? String)
+        XCTAssertTrue(gaPrompt.contains("voice-gateway"))
+        let gaTurn = try XCTUnwrap(gaInput["turn_detection"] as? [String: Any])
+        XCTAssertNil(gaTurn["create_response"])
 
         let legacyJSON = try RealtimeTranscriptionSession.buildSessionUpdateJSON(settings: settings, legacySchema: true)
         let legacyObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(legacyJSON.utf8)) as? [String: Any])
+        XCTAssertEqual(legacyObj["type"] as? String, "transcription_session.update")
         let legacySession = try XCTUnwrap(legacyObj["session"] as? [String: Any])
-        XCTAssertEqual(legacySession["modalities"] as? [String], ["text"])
         XCTAssertEqual(legacySession["input_audio_format"] as? String, "pcm16")
+        let legacyTranscription = try XCTUnwrap(legacySession["input_audio_transcription"] as? [String: Any])
+        XCTAssertEqual(legacyTranscription["model"] as? String, "gpt-4o-transcribe")
+        XCTAssertEqual(legacyTranscription["language"] as? String, "zh")
     }
 
     // MARK: - LLMRewriteClient Tests

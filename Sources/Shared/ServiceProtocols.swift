@@ -24,7 +24,7 @@ import Foundation
 //    - Error JSON: `{"error": {"message": "...", "type": "invalid_request_error"}}`
 //
 // 3. Realtime WebSocket Proxy (`GET /v1/realtime`):
-//    - Route: `ws(s)://{baseURL}/v1/realtime?model=gpt-realtime-2.1-mini`
+//    - Route: `ws(s)://{baseURL}/v1/realtime?intent=transcription`
 //    - Auth: `Authorization: Bearer <apiKey>` (also supports `x-goog-api-key`, `api-key`, `?key=`,
 //      or `Sec-WebSocket-Protocol: openai-insecure-api-key.<apiKey>`)
 //    - Protocol: Bidirectional OpenAI Realtime JSON events (`session.update`,
