@@ -472,6 +472,87 @@ final class IOSCoreTests: XCTestCase {
         XCTAssertTrue(coordinator.settings.enableLLMRewrite)
     }
 
+    func testIOSAudioCapturePipelineRebuildsConvertersOnSampleRateChange() throws {
+        let format48k = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let pipeline = try IOSAudioCapturePipeline(inputFormat: format48k)
+
+        for _ in 0..<5 {
+            let buffer = try makeSinePCMBuffer(frequencyHz: 440, sampleRate: 48_000, frameCount: 4_800, amplitude: 0.4)
+            _ = pipeline.processBuffer(buffer, elapsed: 0.5, shouldEmitLevel: false)
+        }
+        XCTAssertTrue(pipeline.inputSignature.matches(sampleRate: 48_000))
+
+        for _ in 0..<5 {
+            let buffer = try makeSinePCMBuffer(frequencyHz: 440, sampleRate: 16_000, frameCount: 1_600, amplitude: 0.4)
+            _ = pipeline.processBuffer(buffer, elapsed: 1.0, shouldEmitLevel: false)
+        }
+        XCTAssertTrue(pipeline.inputSignature.matches(sampleRate: 16_000))
+
+        let flushed = pipeline.flushAndReset()
+        XCTAssertTrue(flushed.hasAudibleSignal)
+        XCTAssertGreaterThan(flushed.pcm16kData.count, 16_000)
+
+        let tailSamples: [Int16] = flushed.pcm16kData.withUnsafeBytes { raw in
+            let all = Array(raw.bindMemory(to: Int16.self))
+            let tailCount = min(6_400, all.count / 2)
+            return Array(all.suffix(tailCount))
+        }
+        var zeroCrossings = 0
+        for i in 1..<tailSamples.count where tailSamples[i - 1] <= 0 && tailSamples[i] > 0 {
+            zeroCrossings += 1
+        }
+        let tailDuration = Double(tailSamples.count) / 16_000.0
+        let estimatedHz = Double(zeroCrossings) / tailDuration
+        XCTAssertEqual(estimatedHz, 440.0, accuracy: 30.0)
+    }
+
+    func testIOSAudioCapturePipelineResetClearsConverterResidueBetweenCaptures() throws {
+        let format48k = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let pipeline = try IOSAudioCapturePipeline(inputFormat: format48k)
+
+        for _ in 0..<4 {
+            let active = try makeSinePCMBuffer(frequencyHz: 440, sampleRate: 48_000, frameCount: 4_800, amplitude: 0.5)
+            _ = pipeline.processBuffer(active, elapsed: 0.4, shouldEmitLevel: false)
+        }
+        let first = pipeline.flushAndReset()
+        XCTAssertTrue(first.hasAudibleSignal)
+
+        for _ in 0..<4 {
+            let silent = try makeSinePCMBuffer(frequencyHz: 440, sampleRate: 48_000, frameCount: 4_800, amplitude: 0)
+            _ = pipeline.processBuffer(silent, elapsed: 0.4, shouldEmitLevel: false)
+        }
+        let second = pipeline.flushAndReset()
+        XCTAssertFalse(second.hasAudibleSignal)
+        XCTAssertEqual(second.maxPCM16kAbsSample, 0)
+    }
+
+    func testIOSAudioCapturePipelineTriggersSilentRecoveryAndDistinguishesRoomNoise() throws {
+        let format48k = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let pipeline = try IOSAudioCapturePipeline(inputFormat: format48k)
+
+        for idx in 1...13 {
+            let zeroBuffer = try makeSinePCMBuffer(frequencyHz: 440, sampleRate: 48_000, frameCount: 4_800, amplitude: 0)
+            let out = pipeline.processBuffer(zeroBuffer, elapsed: Double(idx) * 0.1, shouldEmitLevel: false)
+            if idx == IOSAudioCapturePipeline.sustainedZeroBufferThreshold {
+                XCTAssertTrue(out.shouldAttemptSilentRecovery)
+            } else {
+                XCTAssertFalse(out.shouldAttemptSilentRecovery)
+            }
+        }
+
+        let silentFlush = pipeline.flushAndReset()
+        XCTAssertFalse(silentFlush.hasAudibleSignal)
+
+        for _ in 0..<4 {
+            let roomNoise = try makeSinePCMBuffer(frequencyHz: 200, sampleRate: 48_000, frameCount: 4_800, amplitude: 0.015)
+            let out = pipeline.processBuffer(roomNoise, elapsed: 0.4, shouldEmitLevel: false)
+            XCTAssertFalse(out.shouldAttemptSilentRecovery)
+        }
+        let noisyFlush = pipeline.flushAndReset()
+        XCTAssertTrue(noisyFlush.hasAudibleSignal)
+        XCTAssertGreaterThan(noisyFlush.maxPCM16kAbsSample, IOSAudioCapturePipeline.minimumAudiblePCM16Peak)
+    }
+
     private func makeSinePCMBuffer(
         frequencyHz: Double,
         sampleRate: Double,

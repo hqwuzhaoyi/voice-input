@@ -20,6 +20,7 @@ final class IOSAudioRecordingService: AudioRecordingServicing, @unchecked Sendab
     private var isCapturing = false
     private var _onBackgroundSessionInvalidated: (@Sendable () -> Void)?
     nonisolated(unsafe) private var interruptionObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var routeChangeObserver: NSObjectProtocol?
     nonisolated(unsafe) private var mediaResetObserver: NSObjectProtocol?
 
     var onBackgroundSessionInvalidated: (@Sendable () -> Void)? {
@@ -51,11 +52,22 @@ final class IOSAudioRecordingService: AudioRecordingServicing, @unchecked Sendab
         ) { [weak self] _ in
             self?.handleMediaServicesReset()
         }
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: session,
+            queue: nil
+        ) { [weak self] notification in
+            let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            self?.handleAudioSessionRouteChange(rawReason: rawReason)
+        }
     }
 
     deinit {
         if let interruptionObserver {
             NotificationCenter.default.removeObserver(interruptionObserver)
+        }
+        if let routeChangeObserver {
+            NotificationCenter.default.removeObserver(routeChangeObserver)
         }
         if let mediaResetObserver {
             NotificationCenter.default.removeObserver(mediaResetObserver)
@@ -155,12 +167,16 @@ final class IOSAudioRecordingService: AudioRecordingServicing, @unchecked Sendab
         }
         try Self.configureAudioSession()
 
+        let audioSession = AVAudioSession.sharedInstance()
+        let currentRouteInputUID = audioSession.currentRoute.inputs.first?.uid
+        let currentSessionRate = audioSession.sampleRate
+
         let existing = lock.withLock { () -> IOSCaptureSession? in
             warmStandbyEnabled = true
             return warmSession
         }
 
-        if let existing {
+        if let existing, existing.matchesCurrentRoute(inputUID: currentRouteInputUID, sessionSampleRate: currentSessionRate) {
             if existing.isEngineRunning {
                 Self.logger.notice("prepareBackgroundSession reused already-running warm standby engine")
                 return
@@ -181,6 +197,18 @@ final class IOSAudioRecordingService: AudioRecordingServicing, @unchecked Sendab
                 if removed {
                     existing.stopAndReset(discardBuffers: true)
                 }
+            }
+        } else if let existing {
+            Self.logger.notice("prepareBackgroundSession discarding warm engine due to route drift uid=\(currentRouteInputUID ?? "nil") sr=\(currentSessionRate)")
+            let removed = lock.withLock { () -> Bool in
+                if warmSession === existing {
+                    warmSession = nil
+                    return true
+                }
+                return false
+            }
+            if removed {
+                existing.stopAndReset(discardBuffers: true)
             }
         }
 
@@ -231,10 +259,14 @@ final class IOSAudioRecordingService: AudioRecordingServicing, @unchecked Sendab
             throw VoiceInputError.microphonePermissionDenied
         }
 
-        let currentRouteInputUID = AVAudioSession.sharedInstance().currentRoute.inputs.first?.uid
+        let audioSession = AVAudioSession.sharedInstance()
+        let currentRouteInputUID = audioSession.currentRoute.inputs.first?.uid
+        let currentSessionRate = audioSession.sampleRate
         let requestedPreferredSwitch = deviceUID.map { !$0.isEmpty && $0 != currentRouteInputUID } ?? false
 
-        if !requestedPreferredSwitch, let existingWarm = lock.withLock({ warmSession }) {
+        if !requestedPreferredSwitch,
+           let existingWarm = lock.withLock({ warmSession }),
+           existingWarm.matchesCurrentRoute(inputUID: currentRouteInputUID, sessionSampleRate: currentSessionRate) {
             if existingWarm.isEngineRunning {
                 Self.logger.notice("startRecording reusing running warm standby engine")
                 lock.withLock {
@@ -246,7 +278,7 @@ final class IOSAudioRecordingService: AudioRecordingServicing, @unchecked Sendab
 
             do {
                 Self.logger.notice("startRecording reactivating warm standby session without setCategory")
-                try AVAudioSession.sharedInstance().setActive(true)
+                try audioSession.setActive(true)
                 try existingWarm.restartEngine()
                 lock.withLock {
                     isCapturing = true
@@ -267,6 +299,8 @@ final class IOSAudioRecordingService: AudioRecordingServicing, @unchecked Sendab
                     existingWarm.stopAndReset(discardBuffers: true)
                 }
             }
+        } else if !requestedPreferredSwitch, lock.withLock({ warmSession != nil }) {
+            Self.logger.notice("startRecording bypassing warm session due to route drift uid=\(currentRouteInputUID ?? "nil") sr=\(currentSessionRate)")
         }
 
         Self.logger.notice("startRecording creating cold capture session switchPreferred=\(requestedPreferredSwitch)")
@@ -321,18 +355,17 @@ final class IOSAudioRecordingService: AudioRecordingServicing, @unchecked Sendab
         }
 
         let captured: IOSCaptureSession.StopResult
+        let stoppedSession: IOSCaptureSession
         switch disposition {
         case .keepWarm(let session):
+            stoppedSession = session
             captured = session.endCaptureAndFlush()
             Self.logger.notice("stopRecording flushed while keeping warm standby engine elapsed=\(captured.elapsedDuration)")
         case .teardown(let session):
+            stoppedSession = session
             captured = session.stopAndFlush()
             try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
             Self.logger.notice("stopRecording tore down engine elapsed=\(captured.elapsedDuration)")
-        }
-
-        if let remaining24k = captured.remaining24kChunk {
-            broadcastPCMChunk(remaining24k)
         }
 
         guard captured.elapsedDuration >= Self.minimumRecordingDuration else {
@@ -340,6 +373,15 @@ final class IOSAudioRecordingService: AudioRecordingServicing, @unchecked Sendab
         }
         guard !captured.pcm16kData.isEmpty else {
             throw VoiceInputError.emptyAudioData
+        }
+        guard captured.hasAudibleSignal else {
+            Self.logger.error("stopRecording rejected silent/all-zero capture maxAbs=\(captured.maxPCM16kAbsSample); invalidating warm session")
+            invalidateWarmSessionAfterSilentFailure(stoppedSession)
+            throw VoiceInputError.emptyAudioData
+        }
+
+        if let remaining24k = captured.remaining24kChunk {
+            broadcastPCMChunk(remaining24k)
         }
 
         let wavData = WAVEncoder.encodePCM16(
@@ -398,8 +440,122 @@ final class IOSAudioRecordingService: AudioRecordingServicing, @unchecked Sendab
             },
             onPCMChunk: { [weak self] chunk in
                 self?.broadcastPCMChunk(chunk)
+            },
+            onConfigurationChange: { [weak self] in
+                Task { [weak self] in
+                    self?.handleRouteOrConfigurationChange(source: "engineConfigChange")
+                }
+            },
+            onSustainedZeroInput: { [weak self] in
+                Task { [weak self] in
+                    self?.handleSustainedZeroInput()
+                }
             }
         )
+    }
+
+    private func handleAudioSessionRouteChange(rawReason: UInt?) {
+        guard let rawReason, let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else {
+            return
+        }
+        switch reason {
+        case .newDeviceAvailable,
+             .oldDeviceUnavailable,
+             .categoryChange,
+             .override,
+             .wakeFromSleep,
+             .routeConfigurationChange:
+            Task { [weak self] in
+                self?.handleRouteOrConfigurationChange(source: "routeChange(\(reason.rawValue))")
+            }
+        default:
+            break
+        }
+    }
+
+    private func handleRouteOrConfigurationChange(source: String) {
+        let (session, standby, capturing) = lock.withLock { (warmSession, warmStandbyEnabled, isCapturing) }
+        guard let session else { return }
+
+        let audioSession = AVAudioSession.sharedInstance()
+        let currentUID = audioSession.currentRoute.inputs.first?.uid
+        let currentRate = audioSession.sampleRate
+        if session.isEngineRunning && session.matchesCurrentRoute(inputUID: currentUID, sessionSampleRate: currentRate) {
+            return
+        }
+
+        Self.logger.notice(
+            "Reconfiguring capture session source=\(source) capturing=\(capturing) standby=\(standby) newUID=\(currentUID ?? "nil") newRate=\(currentRate)"
+        )
+        do {
+            try audioSession.setActive(true)
+            try session.reconfigureForCurrentHardwareFormat()
+            return
+        } catch {
+            Self.logger.error("Capture session reconfigure failed source=\(source): \(error.localizedDescription)")
+        }
+
+        guard !capturing else { return }
+        let removed = lock.withLock { () -> Bool in
+            if warmSession === session && !isCapturing {
+                warmSession = nil
+                return true
+            }
+            return false
+        }
+        if removed {
+            session.stopAndReset(discardBuffers: true)
+        }
+
+        guard standby else { return }
+        do {
+            try Self.configureAudioSession()
+            let replacement = try makeCaptureSession()
+            let previous = lock.withLock { () -> IOSCaptureSession? in
+                guard warmStandbyEnabled, !isCapturing else { return nil }
+                let old = warmSession
+                warmSession = replacement
+                return old
+            }
+            previous?.stopAndReset(discardBuffers: true)
+            if lock.withLock({ warmSession === replacement }) {
+                try replacement.start()
+                Self.logger.notice("Recreated warm standby session after route change source=\(source)")
+            } else {
+                replacement.stopAndReset(discardBuffers: true)
+            }
+        } catch {
+            Self.logger.error("Failed to recreate warm standby session after route change: \(error.localizedDescription)")
+            let handler = lock.withLock { () -> (@Sendable () -> Void)? in
+                warmStandbyEnabled = false
+                warmSession = nil
+                return _onBackgroundSessionInvalidated
+            }
+            handler?()
+        }
+    }
+
+    private func handleSustainedZeroInput() {
+        let (session, capturing) = lock.withLock { (warmSession, isCapturing) }
+        guard capturing, let session else { return }
+
+        Self.logger.warning("Sustained zero-amplitude input detected during capture; bouncing audio session and engine tap")
+        do {
+            try AVAudioSession.sharedInstance().setActive(true)
+            try session.reconfigureForCurrentHardwareFormat()
+            Self.logger.notice("Bounced audio session and tap after sustained zero input")
+        } catch {
+            Self.logger.error("Failed silent-input recovery reconfigure: \(error.localizedDescription)")
+        }
+    }
+
+    private func invalidateWarmSessionAfterSilentFailure(_ session: IOSCaptureSession) {
+        let removed = lock.withLock { () -> IOSCaptureSession? in
+            guard warmSession === session, !isCapturing else { return nil }
+            warmSession = nil
+            return session
+        }
+        removed?.stopAndReset(discardBuffers: true)
     }
 
     private func handleAudioSessionInterruption(rawType: UInt?, rawOptions: UInt?) {
@@ -527,35 +683,27 @@ private final class IOSCaptureSession: @unchecked Sendable {
         var pcm16kData: Data
         var remaining24kChunk: AudioPCMChunk?
         var elapsedDuration: TimeInterval
-    }
-
-    private final class SingleUseBufferBox: @unchecked Sendable {
-        var buffer: AVAudioPCMBuffer?
-
-        init(_ buffer: AVAudioPCMBuffer) {
-            self.buffer = buffer
-        }
+        var hasAudibleSignal: Bool
+        var maxPCM16kAbsSample: Int
     }
 
     private let stateLock = NSLock()
     private let engine: AVAudioEngine
-    private let inputFormat: AVAudioFormat
-    private let format24k: AVAudioFormat
-    private let format16k: AVAudioFormat
-    private let converter24k: AVAudioConverter
-    private let converter16k: AVAudioConverter
-    private let spectrumAnalyzer: IOSSpectrumAnalyzer
+    private let pipeline: IOSAudioCapturePipeline
+    private var tapFormat: AVAudioFormat
+    private var routeInputUID: String?
 
     private let onLevelFrame: @Sendable (AudioLevelFrame) -> Void
     private let onPCMChunk: @Sendable (AudioPCMChunk) -> Void
+    private let onConfigurationChange: @Sendable () -> Void
+    private let onSustainedZeroInput: @Sendable () -> Void
+    nonisolated(unsafe) private var configChangeObserver: NSObjectProtocol?
 
     private var isStopped = false
     private var isCapturing = false
     private var tapInstalled = false
     private var startedUptime: TimeInterval = 0
     private var lastLevelEmittedUptime: TimeInterval = 0
-    private var pending24kData = Data()
-    private var pcm16kData = Data()
 
     var isEngineRunning: Bool {
         engine.isRunning
@@ -563,56 +711,58 @@ private final class IOSCaptureSession: @unchecked Sendable {
 
     init(
         onLevelFrame: @escaping @Sendable (AudioLevelFrame) -> Void,
-        onPCMChunk: @escaping @Sendable (AudioPCMChunk) -> Void
+        onPCMChunk: @escaping @Sendable (AudioPCMChunk) -> Void,
+        onConfigurationChange: @escaping @Sendable () -> Void,
+        onSustainedZeroInput: @escaping @Sendable () -> Void
     ) throws {
         let engine = AVAudioEngine()
         let inputFormat = engine.inputNode.outputFormat(forBus: 0)
-        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
-            throw VoiceInputError.audioEngineFailure("当前麦克风输入格式无效。")
-        }
-
-        guard let format24k = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: 24_000,
-            channels: 1,
-            interleaved: true
-        ),
-              let format16k = AVAudioFormat(
-                  commonFormat: .pcmFormatInt16,
-                  sampleRate: 16_000,
-                  channels: 1,
-                  interleaved: true
-              ) else {
-            throw VoiceInputError.audioEngineFailure("无法创建目标 PCM 格式。")
-        }
-
-        guard let converter24k = AVAudioConverter(from: inputFormat, to: format24k),
-              let converter16k = AVAudioConverter(from: inputFormat, to: format16k) else {
-            throw VoiceInputError.audioEngineFailure("无法初始化音频转换器。")
-        }
-
-        converter24k.sampleRateConverterQuality = AVAudioQuality.high.rawValue
-        converter16k.sampleRateConverterQuality = AVAudioQuality.high.rawValue
+        let pipeline = try IOSAudioCapturePipeline(inputFormat: inputFormat)
 
         self.engine = engine
-        self.inputFormat = inputFormat
-        self.format24k = format24k
-        self.format16k = format16k
-        self.converter24k = converter24k
-        self.converter16k = converter16k
-        self.spectrumAnalyzer = IOSSpectrumAnalyzer(sampleRate: inputFormat.sampleRate)
+        self.pipeline = pipeline
+        self.tapFormat = inputFormat
+        self.routeInputUID = AVAudioSession.sharedInstance().currentRoute.inputs.first?.uid
         self.onLevelFrame = onLevelFrame
         self.onPCMChunk = onPCMChunk
+        self.onConfigurationChange = onConfigurationChange
+        self.onSustainedZeroInput = onSustainedZeroInput
+
+        self.configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleEngineConfigurationChange()
+        }
+    }
+
+    deinit {
+        if let configChangeObserver {
+            NotificationCenter.default.removeObserver(configChangeObserver)
+        }
+    }
+
+    func matchesCurrentRoute(inputUID: String?, sessionSampleRate: Double) -> Bool {
+        stateLock.withLock {
+            guard !isStopped else { return false }
+            guard routeInputUID == inputUID else { return false }
+            if sessionSampleRate > 0 {
+                return pipeline.inputSignature.matches(sampleRate: sessionSampleRate)
+            }
+            return true
+        }
     }
 
     func start() throws {
-        let tapFrames = AVAudioFrameCount(max(512, Int(inputFormat.sampleRate * 0.032)))
-        stateLock.lock()
-        isStopped = false
-        tapInstalled = true
-        stateLock.unlock()
+        let format = stateLock.withLock { () -> AVAudioFormat in
+            isStopped = false
+            tapInstalled = true
+            return tapFormat
+        }
+        let tapFrames = AVAudioFrameCount(max(512, Int(format.sampleRate * 0.032)))
 
-        engine.inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: inputFormat) { [weak self] buffer, _ in
+        engine.inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: format) { [weak self] buffer, _ in
             self?.processIncomingBuffer(buffer)
         }
 
@@ -642,13 +792,55 @@ private final class IOSCaptureSession: @unchecked Sendable {
         }
     }
 
+    func reconfigureForCurrentHardwareFormat() throws {
+        let hadTap: Bool = try stateLock.withLock {
+            guard !isStopped else {
+                throw VoiceInputError.audioEngineFailure("音频捕获会话已停止。")
+            }
+            let currentHadTap = tapInstalled
+            tapInstalled = false
+            return currentHadTap
+        }
+
+        if hadTap {
+            engine.inputNode.removeTap(onBus: 0)
+        }
+        engine.stop()
+
+        let newFormat = engine.inputNode.outputFormat(forBus: 0)
+        guard newFormat.sampleRate > 0, newFormat.channelCount > 0 else {
+            throw VoiceInputError.audioEngineFailure("当前麦克风输入格式无效。")
+        }
+        let newRouteUID = AVAudioSession.sharedInstance().currentRoute.inputs.first?.uid
+
+        try stateLock.withLock {
+            guard !isStopped else {
+                throw VoiceInputError.audioEngineFailure("音频捕获会话已停止。")
+            }
+            try pipeline.rebuildConvertersIfNeeded(for: newFormat)
+            tapFormat = newFormat
+            routeInputUID = newRouteUID
+            tapInstalled = true
+        }
+
+        let tapFrames = AVAudioFrameCount(max(512, Int(newFormat.sampleRate * 0.032)))
+        engine.inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: newFormat) { [weak self] buffer, _ in
+            self?.processIncomingBuffer(buffer)
+        }
+
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            throw VoiceInputError.audioEngineFailure(error.localizedDescription)
+        }
+    }
+
     func beginCapture() {
         stateLock.lock()
         startedUptime = ProcessInfo.processInfo.systemUptime
         lastLevelEmittedUptime = 0
-        pending24kData.removeAll(keepingCapacity: false)
-        pcm16kData.removeAll(keepingCapacity: false)
-        spectrumAnalyzer.reset()
+        pipeline.resetForNewCapture()
         isCapturing = true
         stateLock.unlock()
     }
@@ -660,14 +852,16 @@ private final class IOSCaptureSession: @unchecked Sendable {
         isCapturing = false
         startedUptime = 0
         lastLevelEmittedUptime = 0
-        let remaining24k = pending24kData.isEmpty ? nil : AudioPCMChunk(pcm16Data: pending24kData, sampleRate: 24_000)
-        pending24kData.removeAll(keepingCapacity: false)
-        let result16k = pcm16kData
-        pcm16kData.removeAll(keepingCapacity: false)
-        spectrumAnalyzer.reset()
+        let flushed = pipeline.flushAndReset()
         stateLock.unlock()
 
-        return StopResult(pcm16kData: result16k, remaining24kChunk: remaining24k, elapsedDuration: elapsed)
+        return StopResult(
+            pcm16kData: flushed.pcm16kData,
+            remaining24kChunk: flushed.remaining24kChunk,
+            elapsedDuration: elapsed,
+            hasAudibleSignal: flushed.hasAudibleSignal,
+            maxPCM16kAbsSample: flushed.maxPCM16kAbsSample
+        )
     }
 
     func cancelCapture() {
@@ -675,9 +869,7 @@ private final class IOSCaptureSession: @unchecked Sendable {
         isCapturing = false
         startedUptime = 0
         lastLevelEmittedUptime = 0
-        pending24kData.removeAll(keepingCapacity: false)
-        pcm16kData.removeAll(keepingCapacity: false)
-        spectrumAnalyzer.reset()
+        pipeline.resetForNewCapture()
         stateLock.unlock()
     }
 
@@ -690,14 +882,16 @@ private final class IOSCaptureSession: @unchecked Sendable {
         isCapturing = false
         startedUptime = 0
         lastLevelEmittedUptime = 0
-        let remaining24k = pending24kData.isEmpty ? nil : AudioPCMChunk(pcm16Data: pending24kData, sampleRate: 24_000)
-        pending24kData.removeAll(keepingCapacity: false)
-        let result16k = pcm16kData
-        pcm16kData.removeAll(keepingCapacity: false)
-        spectrumAnalyzer.reset()
+        let flushed = pipeline.flushAndReset()
         stateLock.unlock()
 
-        return StopResult(pcm16kData: result16k, remaining24kChunk: remaining24k, elapsedDuration: elapsed)
+        return StopResult(
+            pcm16kData: flushed.pcm16kData,
+            remaining24kChunk: flushed.remaining24kChunk,
+            elapsedDuration: elapsed,
+            hasAudibleSignal: flushed.hasAudibleSignal,
+            maxPCM16kAbsSample: flushed.maxPCM16kAbsSample
+        )
     }
 
     func stopAndReset(discardBuffers: Bool) {
@@ -707,10 +901,15 @@ private final class IOSCaptureSession: @unchecked Sendable {
             isCapturing = false
             startedUptime = 0
             lastLevelEmittedUptime = 0
-            pending24kData.removeAll(keepingCapacity: false)
-            pcm16kData.removeAll(keepingCapacity: false)
-            spectrumAnalyzer.reset()
+            pipeline.resetForNewCapture()
             stateLock.unlock()
+        }
+    }
+
+    private func handleEngineConfigurationChange() {
+        let shouldNotify = stateLock.withLock { !isStopped }
+        if shouldNotify {
+            onConfigurationChange()
         }
     }
 
@@ -735,45 +934,237 @@ private final class IOSCaptureSession: @unchecked Sendable {
     private func processIncomingBuffer(_ buffer: AVAudioPCMBuffer) {
         guard buffer.frameLength > 0 else { return }
 
-        var chunks24kToEmit: [AudioPCMChunk] = []
-        var levelFrameToEmit: AudioLevelFrame?
-
         stateLock.lock()
         guard !isStopped, isCapturing else {
             stateLock.unlock()
             return
         }
 
+        let now = ProcessInfo.processInfo.systemUptime
+        let shouldEmitLevel = lastLevelEmittedUptime == 0
+            || (now - lastLevelEmittedUptime) >= IOSAudioRecordingService.levelInterval
+        if shouldEmitLevel {
+            lastLevelEmittedUptime = now
+        }
+        let elapsed = startedUptime > 0 ? max(0, now - startedUptime) : 0
+        let output = pipeline.processBuffer(buffer, elapsed: elapsed, shouldEmitLevel: shouldEmitLevel)
+        stateLock.unlock()
+
+        for chunk in output.chunks24k {
+            onPCMChunk(chunk)
+        }
+        if let frame = output.levelFrame {
+            onLevelFrame(frame)
+        }
+        if output.shouldAttemptSilentRecovery {
+            onSustainedZeroInput()
+        }
+    }
+}
+
+// MARK: - IOSAudioCapturePipeline & Format Signature
+
+struct IOSAudioFormatSignature: Equatable, Sendable {
+    var sampleRate: Double
+    var channelCount: AVAudioChannelCount
+    var commonFormat: AVAudioCommonFormat
+    var isInterleaved: Bool
+
+    init(format: AVAudioFormat) {
+        self.sampleRate = format.sampleRate
+        self.channelCount = format.channelCount
+        self.commonFormat = format.commonFormat
+        self.isInterleaved = format.isInterleaved
+    }
+
+    func matches(sampleRate: Double, tolerance: Double = 1.0) -> Bool {
+        abs(self.sampleRate - sampleRate) <= tolerance
+    }
+}
+
+final class IOSAudioCapturePipeline {
+    struct ProcessOutput: Equatable {
+        var chunks24k: [AudioPCMChunk]
+        var levelFrame: AudioLevelFrame?
+        var shouldAttemptSilentRecovery: Bool
+    }
+
+    struct FlushOutput: Equatable {
+        var pcm16kData: Data
+        var remaining24kChunk: AudioPCMChunk?
+        var hasAudibleSignal: Bool
+        var maxPCM16kAbsSample: Int
+    }
+
+    private final class SingleUseBufferBox: @unchecked Sendable {
+        var buffer: AVAudioPCMBuffer?
+
+        init(_ buffer: AVAudioPCMBuffer) {
+            self.buffer = buffer
+        }
+    }
+
+    static let chunkBytes24k = 4_800
+    static let maxPCM16kBytes = 24 * 1024 * 1024
+    static let minimumAudiblePCM16Peak = 8
+    static let zeroInputFloatThreshold: Float = 1e-6
+    static let sustainedZeroBufferThreshold = 12
+
+    private(set) var inputSignature: IOSAudioFormatSignature
+    private let format24k: AVAudioFormat
+    private let format16k: AVAudioFormat
+    private var converter24k: AVAudioConverter
+    private var converter16k: AVAudioConverter
+    private var spectrumAnalyzer: IOSSpectrumAnalyzer
+
+    private var pending24kData = Data()
+    private var pcm16kData = Data()
+    private(set) var maxPCM16kAbsSample: Int = 0
+    private(set) var consecutiveZeroInputBuffers: Int = 0
+    private(set) var didTriggerZeroInputRecovery: Bool = false
+
+    init(inputFormat: AVAudioFormat) throws {
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            throw VoiceInputError.audioEngineFailure("当前麦克风输入格式无效。")
+        }
+
+        guard let format24k = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: 24_000,
+            channels: 1,
+            interleaved: true
+        ),
+              let format16k = AVAudioFormat(
+                  commonFormat: .pcmFormatInt16,
+                  sampleRate: 16_000,
+                  channels: 1,
+                  interleaved: true
+              ) else {
+            throw VoiceInputError.audioEngineFailure("无法创建目标 PCM 格式。")
+        }
+
+        let (c24, c16) = try Self.makeConverters(from: inputFormat, format24k: format24k, format16k: format16k)
+
+        self.inputSignature = IOSAudioFormatSignature(format: inputFormat)
+        self.format24k = format24k
+        self.format16k = format16k
+        self.converter24k = c24
+        self.converter16k = c16
+        self.spectrumAnalyzer = IOSSpectrumAnalyzer(sampleRate: inputFormat.sampleRate)
+    }
+
+    func rebuildConvertersIfNeeded(for format: AVAudioFormat) throws {
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            throw VoiceInputError.audioEngineFailure("当前麦克风输入格式无效。")
+        }
+        let incoming = IOSAudioFormatSignature(format: format)
+        guard incoming != inputSignature else { return }
+
+        let (c24, c16) = try Self.makeConverters(from: format, format24k: format24k, format16k: format16k)
+        converter24k = c24
+        converter16k = c16
+        spectrumAnalyzer = IOSSpectrumAnalyzer(sampleRate: format.sampleRate)
+        inputSignature = incoming
+    }
+
+    func resetForNewCapture() {
+        converter24k.reset()
+        converter16k.reset()
+        pending24kData.removeAll(keepingCapacity: false)
+        pcm16kData.removeAll(keepingCapacity: false)
+        spectrumAnalyzer.reset()
+        maxPCM16kAbsSample = 0
+        consecutiveZeroInputBuffers = 0
+        didTriggerZeroInputRecovery = false
+    }
+
+    func processBuffer(
+        _ buffer: AVAudioPCMBuffer,
+        elapsed: TimeInterval,
+        shouldEmitLevel: Bool
+    ) -> ProcessOutput {
+        guard buffer.frameLength > 0 else {
+            return ProcessOutput(chunks24k: [], levelFrame: nil, shouldAttemptSilentRecovery: false)
+        }
+
+        try? rebuildConvertersIfNeeded(for: buffer.format)
+
+        let inputPeak = Self.peakFloatAmplitude(in: buffer)
+        if inputPeak < Self.zeroInputFloatThreshold {
+            consecutiveZeroInputBuffers += 1
+        } else {
+            consecutiveZeroInputBuffers = 0
+        }
+
+        var chunks24k: [AudioPCMChunk] = []
         if let data24k = convertBuffer(buffer, using: converter24k, outputFormat: format24k) {
             pending24kData.append(data24k)
-            while pending24kData.count >= IOSAudioRecordingService.chunkBytes24kLimit {
-                let slice = Data(pending24kData.prefix(IOSAudioRecordingService.chunkBytes24kLimit))
-                pending24kData.removeFirst(IOSAudioRecordingService.chunkBytes24kLimit)
-                chunks24kToEmit.append(AudioPCMChunk(pcm16Data: slice, sampleRate: 24_000))
+            while pending24kData.count >= Self.chunkBytes24k {
+                let slice = Data(pending24kData.prefix(Self.chunkBytes24k))
+                pending24kData.removeFirst(Self.chunkBytes24k)
+                chunks24k.append(AudioPCMChunk(pcm16Data: slice, sampleRate: 24_000))
             }
         }
 
         if let data16k = convertBuffer(buffer, using: converter16k, outputFormat: format16k) {
-            let remaining = IOSAudioRecordingService.maxPCM16kBytesLimit - pcm16kData.count
+            let chunkPeak = Self.maxAbsInt16(in: data16k)
+            if chunkPeak > maxPCM16kAbsSample {
+                maxPCM16kAbsSample = chunkPeak
+            }
+            let remaining = Self.maxPCM16kBytes - pcm16kData.count
             if remaining > 0 {
                 pcm16kData.append(data16k.prefix(remaining))
             }
         }
 
-        let now = ProcessInfo.processInfo.systemUptime
-        if lastLevelEmittedUptime == 0 || (now - lastLevelEmittedUptime) >= IOSAudioRecordingService.levelInterval {
-            lastLevelEmittedUptime = now
-            let elapsed = startedUptime > 0 ? max(0, now - startedUptime) : 0
-            levelFrameToEmit = spectrumAnalyzer.analyze(buffer: buffer, duration: elapsed)
+        var shouldRecover = false
+        if !didTriggerZeroInputRecovery,
+           consecutiveZeroInputBuffers >= Self.sustainedZeroBufferThreshold,
+           maxPCM16kAbsSample < Self.minimumAudiblePCM16Peak {
+            didTriggerZeroInputRecovery = true
+            shouldRecover = true
         }
-        stateLock.unlock()
 
-        for chunk in chunks24kToEmit {
-            onPCMChunk(chunk)
+        let levelFrame = shouldEmitLevel
+            ? spectrumAnalyzer.analyze(buffer: buffer, duration: elapsed)
+            : nil
+
+        return ProcessOutput(
+            chunks24k: chunks24k,
+            levelFrame: levelFrame,
+            shouldAttemptSilentRecovery: shouldRecover
+        )
+    }
+
+    func flushAndReset() -> FlushOutput {
+        let remaining24k = pending24kData.isEmpty
+            ? nil
+            : AudioPCMChunk(pcm16Data: pending24kData, sampleRate: 24_000)
+        let result16k = pcm16kData
+        let peak = maxPCM16kAbsSample
+        let audible = !result16k.isEmpty && peak >= Self.minimumAudiblePCM16Peak
+        resetForNewCapture()
+
+        return FlushOutput(
+            pcm16kData: result16k,
+            remaining24kChunk: remaining24k,
+            hasAudibleSignal: audible,
+            maxPCM16kAbsSample: peak
+        )
+    }
+
+    private static func makeConverters(
+        from inputFormat: AVAudioFormat,
+        format24k: AVAudioFormat,
+        format16k: AVAudioFormat
+    ) throws -> (AVAudioConverter, AVAudioConverter) {
+        guard let c24 = AVAudioConverter(from: inputFormat, to: format24k),
+              let c16 = AVAudioConverter(from: inputFormat, to: format16k) else {
+            throw VoiceInputError.audioEngineFailure("无法初始化音频转换器。")
         }
-        if let frame = levelFrameToEmit {
-            onLevelFrame(frame)
-        }
+        c24.sampleRateConverterQuality = AVAudioQuality.high.rawValue
+        c16.sampleRateConverterQuality = AVAudioQuality.high.rawValue
+        return (c24, c16)
     }
 
     private func convertBuffer(
@@ -808,6 +1199,45 @@ private final class IOSCaptureSession: @unchecked Sendable {
 
         let byteCount = Int(outputBuffer.frameLength) * MemoryLayout<Int16>.size
         return Data(bytes: int16Data[0], count: byteCount)
+    }
+
+    private static func peakFloatAmplitude(in buffer: AVAudioPCMBuffer) -> Float {
+        let frames = Int(buffer.frameLength)
+        let channels = max(1, Int(buffer.format.channelCount))
+        guard frames > 0 else { return 0 }
+
+        var peak: Float = 0
+        if let floatData = buffer.floatChannelData {
+            for ch in 0..<channels {
+                let ptr = floatData[ch]
+                for i in 0..<frames {
+                    let a = abs(ptr[i])
+                    if a > peak { peak = a }
+                }
+            }
+        } else if let int16Data = buffer.int16ChannelData {
+            let scale: Float = 1.0 / Float(Int16.max)
+            for ch in 0..<channels {
+                let ptr = int16Data[ch]
+                for i in 0..<frames {
+                    let a = abs(Float(ptr[i]) * scale)
+                    if a > peak { peak = a }
+                }
+            }
+        }
+        return peak
+    }
+
+    private static func maxAbsInt16(in data: Data) -> Int {
+        data.withUnsafeBytes { raw in
+            let buf = raw.bindMemory(to: Int16.self)
+            var peak = 0
+            for sample in buf {
+                let value = sample == Int16.min ? Int(Int16.max) : abs(Int(sample))
+                if value > peak { peak = value }
+            }
+            return peak
+        }
     }
 }
 
