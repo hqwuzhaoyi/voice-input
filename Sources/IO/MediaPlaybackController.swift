@@ -27,11 +27,22 @@ struct CoreAudioSystemOutputVolumeController: SystemOutputVolumeControlling {
     func currentOutputVolume(deviceID: AudioDeviceID) -> Float? {
         guard deviceID != 0 else { return nil }
         let hardware = CoreAudioBluetoothHardware.shared
-        let isSettable = hardware.hasSettableVolume(deviceID, element: kAudioObjectPropertyElementMain)
-            || (hardware.hasSettableVolume(deviceID, element: 1) && hardware.hasSettableVolume(deviceID, element: 2))
-            || hardware.hasSettableVirtualMainVolume(deviceID)
-        guard isSettable else { return nil }
-        return hardware.getVirtualMainVolume(deviceID)
+        if hardware.hasSettableVolume(deviceID, element: kAudioObjectPropertyElementMain) {
+            return hardware.getChannelVolume(deviceID, element: kAudioObjectPropertyElementMain)
+                ?? hardware.getVirtualMainVolume(deviceID)
+        }
+        if hardware.hasSettableVolume(deviceID, element: 1),
+           hardware.hasSettableVolume(deviceID, element: 2) {
+            if let left = hardware.getChannelVolume(deviceID, element: 1),
+               let right = hardware.getChannelVolume(deviceID, element: 2) {
+                return (left + right) * 0.5
+            }
+            return hardware.getVirtualMainVolume(deviceID)
+        }
+        if hardware.hasSettableVirtualMainVolume(deviceID) {
+            return hardware.getVirtualMainVolume(deviceID)
+        }
+        return nil
     }
 
     @discardableResult
@@ -181,7 +192,7 @@ actor MediaPlaybackController: MediaPlaybackControlling {
         postPlayWarmupMilliseconds: UInt64 = 45,
         fadeInDurationMilliseconds: UInt64 = 300,
         fadeInSteps: Int = 24,
-        manualVolumeTolerance: Float = 0.035,
+        manualVolumeTolerance: Float = 0.10,
         minimumFadableVolume: Float = 0.015,
         selfPID: pid_t = ProcessInfo.processInfo.processIdentifier
     ) {
@@ -449,17 +460,20 @@ actor MediaPlaybackController: MediaPlaybackControlling {
 
         let steps = max(fadeOutSteps, 1)
         let stepMs = max(UInt64(1), durationMs / UInt64(steps))
-        var lastWritten = startVolume
+        var minObservedLive = startVolume
 
         for step in 1...steps {
             guard operationGeneration == gen, didPauseMedia, !Task.isCancelled else { return }
 
-            if step > 1, let live = volumeController.currentOutputVolume(deviceID: deviceID),
-               abs(live - lastWritten) > manualVolumeTolerance {
-                userOverrodeVolume = true
-                isVolumeAttenuated = false
-                emergencyRestoreLock.withLock { $0 = nil }
-                break
+            if step > 1, let live = volumeController.currentOutputVolume(deviceID: deviceID) {
+                if live > minObservedLive + manualVolumeTolerance,
+                   live >= max(minimumFadableVolume, 0.12) {
+                    userOverrodeVolume = true
+                    isVolumeAttenuated = false
+                    emergencyRestoreLock.withLock { $0 = nil }
+                    break
+                }
+                minObservedLive = min(minObservedLive, live)
             }
 
             let progress = Float(step) / Float(steps)
@@ -467,7 +481,6 @@ actor MediaPlaybackController: MediaPlaybackControlling {
                 ? 0.0
                 : max(0.0, min(1.0, startVolume * 0.5 * (1.0 + cosf(Float.pi * progress))))
             _ = volumeController.setOutputVolume(deviceID: deviceID, volume: level)
-            lastWritten = level
 
             if step < steps {
                 try? await Task.sleep(for: .milliseconds(stepMs))
@@ -532,7 +545,7 @@ actor MediaPlaybackController: MediaPlaybackControlling {
         }
 
         if let live = volumeController.currentOutputVolume(deviceID: deviceID),
-           live > manualVolumeTolerance {
+           live > max(Float(0.15), manualVolumeTolerance) {
             userOverrodeVolume = true
             isVolumeAttenuated = false
             emergencyRestoreLock.withLock { $0 = nil }
@@ -593,12 +606,28 @@ actor MediaPlaybackController: MediaPlaybackControlling {
             : volumeController.defaultOutputDeviceID()
 
         let targetVolume: Float? = {
-            if userOverrodeVolume { return nil }
+            let live = deviceID != 0 ? volumeController.currentOutputVolume(deviceID: deviceID) : nil
+            if userOverrodeVolume {
+                // Only defer to the user's manual level if the output is actually audible;
+                // if hardware readback is stranded near zero, recover using the saved level.
+                if let live, live >= max(minimumFadableVolume, 0.12) {
+                    return nil
+                }
+                if let fallback = savedRestoreVolume, fallback >= minimumFadableVolume {
+                    return fallback
+                }
+                return nil
+            }
             if isVolumeAttenuated, let preserved = savedRestoreVolume {
                 return preserved
             }
-            guard deviceID != 0 else { return nil }
-            return volumeController.currentOutputVolume(deviceID: deviceID)
+            if let live, live >= max(minimumFadableVolume, 0.08) {
+                return live
+            }
+            if let fallback = savedRestoreVolume, fallback >= minimumFadableVolume {
+                return fallback
+            }
+            return live
         }()
 
         if let targetVolume,
@@ -622,6 +651,10 @@ actor MediaPlaybackController: MediaPlaybackControlling {
                 guard operationGeneration == gen, !Task.isCancelled else { return }
             }
 
+            // Re-assert 0.0 right before starting fade-in? Keep existing behavior,
+            // AND notice: when userOverrodeVolume was stale-flagged near zero and we recovered above,
+            // reset userOverrodeVolume = false so fade-in completion runs cleanly.
+            userOverrodeVolume = false
             await performFadeInOnly(
                 expectedGeneration: gen,
                 deviceID: deviceID,
@@ -653,18 +686,26 @@ actor MediaPlaybackController: MediaPlaybackControlling {
         let steps = max(fadeInSteps, 1)
         let stepMs = max(UInt64(1), durationMs / UInt64(steps))
         var lastWritten = startVolume
+        var maxObservedLive = startVolume
 
         for step in 1...steps {
             guard operationGeneration == gen, !Task.isCancelled else { return }
 
-            if step > 1, let live = volumeController.currentOutputVolume(deviceID: deviceID),
-               abs(live - lastWritten) > manualVolumeTolerance {
-                userOverrodeVolume = true
-                isFadingIn = false
-                isVolumeAttenuated = false
-                savedRestoreVolume = nil
-                emergencyRestoreLock.withLock { $0 = nil }
-                return
+            if step > 1, let live = volumeController.currentOutputVolume(deviceID: deviceID) {
+                let raisedAboveCurve = live > max(targetVolume, lastWritten) + manualVolumeTolerance
+                let climbedMeaningfully = maxObservedLive >= startVolume + manualVolumeTolerance + 0.04
+                let turnedDownManually = climbedMeaningfully && live < maxObservedLive - manualVolumeTolerance
+                if raisedAboveCurve || turnedDownManually {
+                    userOverrodeVolume = true
+                    isFadingIn = false
+                    isVolumeAttenuated = false
+                    savedRestoreVolume = nil
+                    emergencyRestoreLock.withLock { $0 = nil }
+                    return
+                }
+                if live <= lastWritten + manualVolumeTolerance {
+                    maxObservedLive = max(maxObservedLive, live)
+                }
             }
 
             let progress = Float(step) / Float(steps)
@@ -677,6 +718,19 @@ actor MediaPlaybackController: MediaPlaybackControlling {
 
             if step < steps {
                 try? await Task.sleep(for: .milliseconds(stepMs))
+            }
+        }
+
+        if operationGeneration == gen,
+           !Task.isCancelled,
+           targetVolume >= 0.10,
+           fadeInDurationMilliseconds >= 100 || postPlayWarmupMilliseconds > 0 {
+            try? await Task.sleep(for: .milliseconds(60))
+            if operationGeneration == gen,
+               !Task.isCancelled,
+               let live = volumeController.currentOutputVolume(deviceID: deviceID),
+               live < minimumFadableVolume {
+                _ = volumeController.setOutputVolume(deviceID: deviceID, volume: targetVolume)
             }
         }
 

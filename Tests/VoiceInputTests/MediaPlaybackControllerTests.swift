@@ -508,24 +508,141 @@ final class MediaPlaybackControllerTests: XCTestCase {
         XCTAssertEqual(volumeMock.currentVolume ?? -1, 0.65, accuracy: 0.001)
         await controller.cancelPendingResume()
     }
+
+    func testBluetoothQuantizedAndLaggedReadbackCompletesFadeOutAndFadeIn() async throws {
+        let activeState = OSAllocatedUnfairLock(initialState: [
+            ActiveAudioOutputProcess(pid: 507, bundleID: "com.spotify.client")
+        ])
+        let commands = OSAllocatedUnfairLock(initialState: [MediaPlaybackCommand]())
+        let volumeMock = MockSystemOutputVolumeController(
+            initialVolume: 0.5,
+            quantizationStep: 1.0 / 16.0,
+            readbackLagWrites: 2
+        )
+
+        let controller = MediaPlaybackController(
+            activeOutputProcessesProvider: { activeState.withLock { $0 } },
+            sendMediaCommand: { command in
+                commands.withLock { $0.append(command) }
+                if command == .pause {
+                    activeState.withLock { $0 = [] }
+                } else {
+                    activeState.withLock { $0 = [ActiveAudioOutputProcess(pid: 507, bundleID: "com.spotify.client")] }
+                }
+            },
+            volumeController: volumeMock,
+            pausePollIntervalMilliseconds: 5,
+            pauseSettleDelayMilliseconds: 5,
+            fadeOutDurationMilliseconds: 60,
+            fadeOutSteps: 6,
+            postPauseDrainMilliseconds: 20,
+            postPlayWarmupMilliseconds: 15,
+            fadeInDurationMilliseconds: 100,
+            fadeInSteps: 8,
+            selfPID: 100
+        )
+
+        let didPause = await controller.pauseIfPlaying(waitForSilence: false)
+        XCTAssertTrue(didPause)
+
+        // Wait for background fade-out + pause + drain restore.
+        try await Task.sleep(for: .milliseconds(130))
+        XCTAssertEqual(commands.withLock { $0 }, [.pause])
+        XCTAssertEqual(volumeMock.latestWrittenVolume ?? -1, 0.5, accuracy: 0.0625)
+
+        // Resume with lagged readback (fade-in step 2 initially sees pre-drop stale 0.5).
+        await controller.resumeIfPaused(afterDelayMilliseconds: 0)
+        XCTAssertEqual(commands.withLock { $0 }, [.pause, .play])
+        XCTAssertEqual(
+            volumeMock.latestWrittenVolume ?? -1,
+            0.5,
+            accuracy: 0.0625,
+            "Quantized & lagged Bluetooth readbacks must not abort fade-in recovery"
+        )
+    }
+
+    func testResumeFallsBackToSavedVolumeWhenLiveReadbackIsStaleNearZero() async throws {
+        let activeState = OSAllocatedUnfairLock(initialState: [
+            ActiveAudioOutputProcess(pid: 508, bundleID: "com.spotify.client")
+        ])
+        let commands = OSAllocatedUnfairLock(initialState: [MediaPlaybackCommand]())
+        let volumeMock = MockSystemOutputVolumeController(initialVolume: 0.65)
+
+        let controller = MediaPlaybackController(
+            activeOutputProcessesProvider: { activeState.withLock { $0 } },
+            sendMediaCommand: { command in
+                commands.withLock { $0.append(command) }
+                if command == .pause {
+                    activeState.withLock { $0 = [] }
+                } else {
+                    activeState.withLock { $0 = [ActiveAudioOutputProcess(pid: 508, bundleID: "com.spotify.client")] }
+                }
+            },
+            volumeController: volumeMock,
+            pausePollIntervalMilliseconds: 5,
+            pauseSettleDelayMilliseconds: 5,
+            fadeOutDurationMilliseconds: 40,
+            fadeOutSteps: 4,
+            postPauseDrainMilliseconds: 15,
+            postPlayWarmupMilliseconds: 10,
+            fadeInDurationMilliseconds: 40,
+            fadeInSteps: 4,
+            selfPID: 100
+        )
+
+        let didPause = await controller.pauseIfPlaying(waitForSilence: true)
+        XCTAssertTrue(didPause)
+        try await Task.sleep(for: .milliseconds(50))
+
+        // Simulate bluetoothd transiently reporting 0.0 right before resume.
+        volumeMock.simulateExternalVolumeChange(0.0)
+
+        await controller.resumeIfPaused(afterDelayMilliseconds: 0)
+        XCTAssertEqual(commands.withLock { $0 }, [.pause, .play])
+        XCTAssertEqual(
+            volumeMock.currentVolume ?? -1,
+            0.65,
+            accuracy: 0.001,
+            "Resume must fall back to savedRestoreVolume if live readback is transiently near zero"
+        )
+    }
 }
 
 private final class MockSystemOutputVolumeController: SystemOutputVolumeControlling, @unchecked Sendable {
     private struct State: Sendable {
         var deviceID: AudioDeviceID = 77
         var currentVolume: Float?
+        var readHistory: [Float] = []
         var writtenVolumes: [Float] = []
+        var quantizationStep: Float?
+        var readbackLagWrites: Int = 0
         var onSetVolume: (@Sendable (Float) -> Void)?
     }
 
     private let lock: OSAllocatedUnfairLock<State>
 
-    init(initialVolume: Float?) {
-        self.lock = OSAllocatedUnfairLock(initialState: State(currentVolume: initialVolume))
+    init(
+        initialVolume: Float?,
+        quantizationStep: Float? = nil,
+        readbackLagWrites: Int = 0
+    ) {
+        var initial = State(
+            currentVolume: initialVolume,
+            quantizationStep: quantizationStep,
+            readbackLagWrites: readbackLagWrites
+        )
+        if let initialVolume {
+            initial.readHistory = [initialVolume]
+        }
+        self.lock = OSAllocatedUnfairLock(initialState: initial)
     }
 
     var currentVolume: Float? {
         lock.withLock { $0.currentVolume }
+    }
+
+    var latestWrittenVolume: Float? {
+        lock.withLock { $0.writtenVolumes.last }
     }
 
     var writtenVolumes: [Float] {
@@ -542,23 +659,37 @@ private final class MockSystemOutputVolumeController: SystemOutputVolumeControll
     }
 
     func currentOutputVolume(deviceID _: AudioDeviceID) -> Float? {
-        lock.withLock { $0.currentVolume }
+        lock.withLock { state in
+            guard let live = state.currentVolume else { return nil }
+            guard state.readbackLagWrites > 0, !state.readHistory.isEmpty else {
+                return live
+            }
+            let idx = max(0, state.readHistory.count - 1 - state.readbackLagWrites)
+            return state.readHistory[idx]
+        }
     }
 
     @discardableResult
     func setOutputVolume(deviceID _: AudioDeviceID, volume: Float) -> Bool {
-        let clamped = min(max(volume, 0.0), 1.0)
         let callback = lock.withLock { state -> (@Sendable (Float) -> Void)? in
             guard state.currentVolume != nil else { return nil }
+            var clamped = min(max(volume, 0.0), 1.0)
+            if let step = state.quantizationStep, step > 0 {
+                clamped = min(max((clamped / step).rounded() * step, 0.0), 1.0)
+            }
             state.currentVolume = clamped
+            state.readHistory.append(clamped)
             state.writtenVolumes.append(clamped)
             return state.onSetVolume
         }
-        callback?(clamped)
+        callback?(lock.withLock { $0.currentVolume ?? 0 })
         return true
     }
 
     func simulateExternalVolumeChange(_ volume: Float) {
-        lock.withLock { $0.currentVolume = volume }
+        lock.withLock { state in
+            state.currentVolume = volume
+            state.readHistory.append(volume)
+        }
     }
 }
