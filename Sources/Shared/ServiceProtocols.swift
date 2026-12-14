@@ -54,6 +54,10 @@ protocol AudioRecordingServicing: Sendable {
     /// Device-aware trailing capture grace window to wait before stopping audio capture on key release.
     var recommendedStopTailDelay: TimeInterval { get }
 
+    /// Whether active media playback should finish fading/pausing before starting microphone capture
+    /// (for example, an un-prewarmed Bluetooth headset that would otherwise switch from A2DP to HFP mid-playback).
+    func prefersMediaPauseBeforeStart(deviceUID: String?) -> Bool
+
     /// Lists available audio input devices and marks the system default input.
     func availableInputDevices() async -> [AudioDeviceInfo]
 
@@ -70,6 +74,7 @@ protocol AudioRecordingServicing: Sendable {
 extension AudioRecordingServicing {
     var lastCapturePathDescription: String { "" }
     var recommendedStopTailDelay: TimeInterval { 0 }
+    func prefersMediaPauseBeforeStart(deviceUID _: String?) -> Bool { false }
 }
 
 /// Monitors global Fn/Globe hold-to-talk, double-tap hands-free lock, Esc cancel, and fallback shortcuts.
@@ -98,22 +103,34 @@ protocol PasteControlling: Sendable {
 
 /// Automatically pauses active media playback while dictation is recording and resumes it afterwards.
 protocol MediaPlaybackControlling: Sendable {
-    /// Checks whether non-excluded media is actively producing audio output, sends an explicit pause
-    /// command, and waits for CoreAudio output to stop or fade out before returning `true`.
+    /// Checks whether non-excluded media is actively producing audio output and fades/pauses it.
+    /// When `waitForSilence` is `true`, awaits fade-out / pause confirmation before returning;
+    /// otherwise starts fade-out in the background so dictation capture can start immediately.
     /// Returns `false` if no pausable media was playing or playback ownership is already held.
-    func pauseIfPlaying() async -> Bool
+    func pauseIfPlaying(waitForSilence: Bool) async -> Bool
 
-    /// Schedules an explicit idempotent resume/play command after `delayMs` when this controller
-    /// paused playback for the finished dictation session.
+    /// Schedules an explicit idempotent resume/play command (with smooth fade-in when available)
+    /// after `delayMs` when this controller paused playback for the finished dictation session.
     func resumeIfPaused(afterDelayMilliseconds delayMs: UInt64) async
 
-    /// Cancels any pending auto-resume and clears tracked pause state without sending commands.
+    /// Cancels any pending auto-resume and restores attenuated volume without sending transport commands.
     func cancelPendingResume() async
+
+    /// Synchronously restores any temporarily attenuated output volume during app termination.
+    nonisolated func shutdownSynchronously()
+}
+
+extension MediaPlaybackControlling {
+    func pauseIfPlaying() async -> Bool {
+        await pauseIfPlaying(waitForSilence: true)
+    }
+
+    nonisolated func shutdownSynchronously() {}
 }
 
 /// Default no-op implementation used on platforms or test harnesses without system media control.
 struct NoopMediaPlaybackController: MediaPlaybackControlling {
-    func pauseIfPlaying() async -> Bool { false }
+    func pauseIfPlaying(waitForSilence _: Bool) async -> Bool { false }
     func resumeIfPaused(afterDelayMilliseconds _: UInt64) async {}
     func cancelPendingResume() async {}
 }

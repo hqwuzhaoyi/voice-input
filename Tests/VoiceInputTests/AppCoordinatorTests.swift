@@ -454,6 +454,7 @@ final class AppCoordinatorTests: XCTestCase {
     func testBeginRecordingWaitsForMediaPauseToCompleteBeforeStartingAudioCapture() async throws {
         let deps = MockDependencies()
         deps.settingsStore.stored.autoPauseMediaWhileRecording = true
+        deps.audio.prefersMediaPauseBeforeStartResult = true
         deps.media.pauseReturnValue = true
         deps.media.pauseDelayMilliseconds = 60
 
@@ -469,8 +470,34 @@ final class AppCoordinatorTests: XCTestCase {
 
         let pauseDone = try XCTUnwrap(deps.media.pauseFinishedAt)
         let captureStart = try XCTUnwrap(audioStartTime.withLock { $0 })
+        XCTAssertEqual(deps.media.pauseWaitForSilenceFlags, [true])
         XCTAssertGreaterThanOrEqual(captureStart, pauseDone)
         XCTAssertTrue(coordinator.diagnosticLogs.contains { $0.contains("已自动暂停媒体播放（等待") })
+    }
+
+    func testBeginRecordingStartsImmediatelyWithNonBlockingFadeForLocalOrPrewarmedMic() async throws {
+        let deps = MockDependencies()
+        deps.settingsStore.stored.autoPauseMediaWhileRecording = true
+        deps.audio.prefersMediaPauseBeforeStartResult = false
+        deps.media.pauseReturnValue = true
+        deps.media.pauseDelayMilliseconds = 80
+
+        let audioStartTime = OSAllocatedUnfairLock<TimeInterval?>(initialState: nil)
+        deps.audio.onStartRecording = {
+            audioStartTime.withLock { $0 = ProcessInfo.processInfo.systemUptime }
+        }
+
+        let coordinator = deps.makeCoordinator()
+        await coordinator.start()
+
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        await coordinator.handleHotkeyEvent(.holdStarted)
+
+        let captureStart = try XCTUnwrap(audioStartTime.withLock { $0 })
+        let startDelay = captureStart - startedAt
+        XCTAssertEqual(deps.media.pauseWaitForSilenceFlags, [false])
+        XCTAssertLessThan(startDelay, 0.04)
+        XCTAssertTrue(coordinator.diagnosticLogs.contains { $0.contains("已触发媒体淡出暂停（") })
     }
 }
 
@@ -524,6 +551,7 @@ private final class MockAudioRecordingService: AudioRecordingServicing, @uncheck
     private struct State: Sendable {
         var didCancel = false
         var recommendedStopTailDelay: TimeInterval = 0
+        var prefersMediaPauseBeforeStartResult = false
         var stopCalledAt: Date?
         var onStartRecording: (@Sendable () -> Void)?
         var result = RecordingResult(
@@ -537,6 +565,11 @@ private final class MockAudioRecordingService: AudioRecordingServicing, @uncheck
     var recommendedStopTailDelay: TimeInterval {
         get { lock.withLock { $0.recommendedStopTailDelay } }
         set { lock.withLock { $0.recommendedStopTailDelay = newValue } }
+    }
+
+    var prefersMediaPauseBeforeStartResult: Bool {
+        get { lock.withLock { $0.prefersMediaPauseBeforeStartResult } }
+        set { lock.withLock { $0.prefersMediaPauseBeforeStartResult = newValue } }
     }
 
     var stopCalledAt: Date? {
@@ -572,6 +605,10 @@ private final class MockAudioRecordingService: AudioRecordingServicing, @uncheck
 
     func availableInputDevices() async -> [AudioDeviceInfo] {
         [AudioDeviceInfo(uid: "mock-mic", name: "Mock Mic", isDefault: true)]
+    }
+
+    func prefersMediaPauseBeforeStart(deviceUID _: String?) -> Bool {
+        lock.withLock { $0.prefersMediaPauseBeforeStartResult }
     }
 
     func startRecording(deviceUID: String?) async throws {
@@ -872,6 +909,7 @@ private final class MockMediaPlaybackController: MediaPlaybackControlling, @unch
         var pauseDelayMilliseconds: UInt64 = 0
         var pauseFinishedAt: TimeInterval?
         var pauseCalls = 0
+        var pauseWaitForSilenceFlags: [Bool] = []
         var resumeDelays: [UInt64] = []
         var cancelCalls = 0
     }
@@ -896,6 +934,10 @@ private final class MockMediaPlaybackController: MediaPlaybackControlling, @unch
         lock.withLock { $0.pauseCalls }
     }
 
+    var pauseWaitForSilenceFlags: [Bool] {
+        lock.withLock { $0.pauseWaitForSilenceFlags }
+    }
+
     var resumeDelays: [UInt64] {
         lock.withLock { $0.resumeDelays }
     }
@@ -904,12 +946,13 @@ private final class MockMediaPlaybackController: MediaPlaybackControlling, @unch
         lock.withLock { $0.cancelCalls }
     }
 
-    func pauseIfPlaying() async -> Bool {
+    func pauseIfPlaying(waitForSilence: Bool) async -> Bool {
         let (delayMs, returnValue) = lock.withLock { state -> (UInt64, Bool) in
             state.pauseCalls += 1
+            state.pauseWaitForSilenceFlags.append(waitForSilence)
             return (state.pauseDelayMilliseconds, state.pauseReturnValue)
         }
-        if delayMs > 0 {
+        if waitForSilence && delayMs > 0 {
             try? await Task.sleep(for: .milliseconds(delayMs))
         }
         lock.withLock { $0.pauseFinishedAt = ProcessInfo.processInfo.systemUptime }

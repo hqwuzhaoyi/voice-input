@@ -211,6 +211,7 @@ final class AppCoordinator {
 
     func shutdownForTermination() {
         shutdown()
+        mediaController.shutdownSynchronously()
         airband.shutdownForTermination()
     }
 
@@ -326,11 +327,16 @@ final class AppCoordinator {
 
         airband.beginRecordingSession()
         if settings.autoPauseMediaWhileRecording {
+            let mustWaitForMediaPause = audioService.prefersMediaPauseBeforeStart(deviceUID: settings.selectedInputDeviceUID)
             let pauseBeginUptime = ProcessInfo.processInfo.systemUptime
-            let pausedMedia = await mediaController.pauseIfPlaying()
+            let pausedMedia = await mediaController.pauseIfPlaying(waitForSilence: mustWaitForMediaPause)
             if pausedMedia {
                 let pauseWaitMs = Int(((ProcessInfo.processInfo.systemUptime - pauseBeginUptime) * 1000).rounded())
-                logEvent("已自动暂停媒体播放（等待 \(pauseWaitMs)ms）")
+                if mustWaitForMediaPause {
+                    logEvent("已自动暂停媒体播放（等待 \(pauseWaitMs)ms）")
+                } else {
+                    logEvent("已触发媒体淡出暂停（\(pauseWaitMs)ms）")
+                }
             }
         } else {
             await mediaController.cancelPendingResume()

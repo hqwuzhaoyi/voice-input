@@ -47,6 +47,27 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
         lock.withLock { activeStopTailDelay }
     }
 
+    func prefersMediaPauseBeforeStart(deviceUID: String?) -> Bool {
+        let targetDeviceID = deviceIDResolver(deviceUID)
+        guard targetDeviceID != 0 else { return false }
+
+        // Airband keeps Bluetooth HFP prewarmed on a dedicated IOProc, so starting dictation
+        // will not trigger a jarring A2DP -> HFP profile switch.
+        if let keeper = sharedInputKeeper,
+           keeper.isHolding,
+           keeper.currentHeldDeviceID == targetDeviceID {
+            return false
+        }
+
+        switch deviceTransportTypeResolver(targetDeviceID) {
+        case kAudioDeviceTransportTypeBluetooth,
+             kAudioDeviceTransportTypeBluetoothLE:
+            return true
+        default:
+            return false
+        }
+    }
+
     deinit {
         let session: (any ActiveCaptureSession)?
         let levelValues: [AsyncStream<AudioLevelFrame>.Continuation]
