@@ -1420,6 +1420,14 @@ private final class SendablePCMBufferBox: @unchecked Sendable {
     }
 }
 
+private final class SendableAudioFormatBox: @unchecked Sendable {
+    let format: AVAudioFormat
+
+    init(_ format: AVAudioFormat) {
+        self.format = format
+    }
+}
+
 private final class SharedCoreAudioCaptureSession: ActiveCaptureSession, @unchecked Sendable {
     let pathDescription: String
 
@@ -1459,14 +1467,14 @@ private final class SharedCoreAudioCaptureSession: ActiveCaptureSession, @unchec
         processor.prepareForStart()
 
         let streamASBD = asbd
-        let captureFormat = inputFormat
+        let captureFormatBox = SendableAudioFormatBox(inputFormat)
         let queue = processingQueue
         let proc = processor
 
         guard let tapID = keeper.attachCaptureTap(deviceID: deviceID, handler: { inputData in
             guard let pcmBuffer = CoreAudioBufferCopy.makePCMBuffer(
                 from: inputData,
-                format: captureFormat,
+                format: captureFormatBox.format,
                 asbd: streamASBD
             ) else {
                 return

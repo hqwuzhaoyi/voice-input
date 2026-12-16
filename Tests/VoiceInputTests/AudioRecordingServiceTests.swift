@@ -792,89 +792,89 @@ private final class FakeLiveInputCaptureKeeper: LiveInputCaptureSharing, @unchec
 }
 
 private final class FakeAudioEngineDriver: AudioEngineDriving, @unchecked Sendable {
-    private struct State: @unchecked Sendable {
-        var format: AVAudioFormat
-        var isRunning = false
-        var tapHandler: (@Sendable (AVAudioPCMBuffer) -> Void)?
-        var configHandlers: [UUID: @Sendable () -> Void] = [:]
-        var stopAndResetCalls = 0
-        var removeTapCalls = 0
-        var installTapCalls = 0
-    }
-
-    private let lock: OSAllocatedUnfairLock<State>
-    private let errorsLock = OSAllocatedUnfairLock(initialState: [Error]())
+    private let lock = NSLock()
+    private var format: AVAudioFormat
+    private var isRunningStorage = false
+    private var tapHandler: (@Sendable (AVAudioPCMBuffer) -> Void)?
+    private var configHandlers: [UUID: @Sendable () -> Void] = [:]
+    private var stopAndResetCallsStorage = 0
+    private var removeTapCalls = 0
+    private var installTapCalls = 0
+    private var startErrorsStorage: [Error] = []
 
     var startErrors: [Error] {
-        get { errorsLock.withLock { $0 } }
-        set { errorsLock.withLock { $0 = newValue } }
+        get { lock.withLock { startErrorsStorage } }
+        set { lock.withLock { startErrorsStorage = newValue } }
     }
 
     init(format: AVAudioFormat) {
-        self.lock = OSAllocatedUnfairLock(initialState: State(format: format))
+        self.format = format
     }
 
     var isRunning: Bool {
-        lock.withLock { $0.isRunning }
+        lock.withLock { isRunningStorage }
     }
 
     var currentInputFormat: AVAudioFormat {
-        lock.withLock { $0.format }
+        lock.withLock { format }
     }
 
     var stopAndResetCalls: Int {
-        lock.withLock { $0.stopAndResetCalls }
+        lock.withLock { stopAndResetCallsStorage }
     }
 
     func setInputDevice(uid _: String) throws {}
 
     func installInputTap(bufferSize _: AVAudioFrameCount, handler: @escaping @Sendable (AVAudioPCMBuffer) -> Void) {
-        lock.withLock { state in
-            state.tapHandler = handler
-            state.installTapCalls += 1
+        lock.withLock {
+            tapHandler = handler
+            installTapCalls += 1
         }
     }
 
     func removeInputTap() {
-        lock.withLock { state in
-            state.tapHandler = nil
-            state.removeTapCalls += 1
+        lock.withLock {
+            tapHandler = nil
+            removeTapCalls += 1
         }
     }
 
     func prepareAndStart() throws {
-        let nextError = errorsLock.withLock { errors -> Error? in
-            guard !errors.isEmpty else { return nil }
-            return errors.removeFirst()
+        let nextError = lock.withLock { () -> Error? in
+            guard !startErrorsStorage.isEmpty else { return nil }
+            return startErrorsStorage.removeFirst()
         }
         if let nextError {
             throw nextError
         }
-        lock.withLock { $0.isRunning = true }
+        lock.withLock { isRunningStorage = true }
     }
 
     func stopAndReset() {
-        lock.withLock { state in
-            state.isRunning = false
-            state.stopAndResetCalls += 1
+        lock.withLock {
+            isRunningStorage = false
+            stopAndResetCallsStorage += 1
         }
     }
 
     func observeConfigurationChange(_ handler: @escaping @Sendable () -> Void) -> EngineObserverToken {
         let id = UUID()
-        lock.withLock { $0.configHandlers[id] = handler }
+        lock.withLock { configHandlers[id] = handler }
         return EngineObserverToken { [weak self] in
-            self?.lock.withLock { _ = $0.configHandlers.removeValue(forKey: id) }
+            guard let self else { return }
+            self.lock.withLock {
+                _ = self.configHandlers.removeValue(forKey: id)
+            }
         }
     }
 
     func simulateConfigurationChange(newFormat: AVAudioFormat? = nil) {
-        let handlers = lock.withLock { state -> [@Sendable () -> Void] in
+        let handlers = lock.withLock { () -> [@Sendable () -> Void] in
             if let newFormat {
-                state.format = newFormat
+                format = newFormat
             }
-            state.isRunning = false
-            return Array(state.configHandlers.values)
+            isRunningStorage = false
+            return Array(configHandlers.values)
         }
         for handler in handlers {
             handler()
@@ -882,10 +882,10 @@ private final class FakeAudioEngineDriver: AudioEngineDriving, @unchecked Sendab
     }
 
     func emitSineWave(sampleRate: Double, channels: Int, framesPerChunk: Int, chunkCount: Int) {
-        let (handler, format) = lock.withLock { ($0.tapHandler, $0.format) }
+        let (handler, activeFormat) = lock.withLock { (tapHandler, format) }
         guard let handler else { return }
         for chunkIdx in 0..<chunkCount {
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(framesPerChunk)) else {
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: activeFormat, frameCapacity: AVAudioFrameCount(framesPerChunk)) else {
                 continue
             }
             buffer.frameLength = AVAudioFrameCount(framesPerChunk)
@@ -894,7 +894,7 @@ private final class FakeAudioEngineDriver: AudioEngineDriving, @unchecked Sendab
                 for frame in 0..<framesPerChunk {
                     let t = Double(baseFrame + frame) / sampleRate
                     let value = Float(0.35 * sin(2.0 * Double.pi * 440.0 * t))
-                    for ch in 0..<min(channels, Int(format.channelCount)) {
+                    for ch in 0..<min(channels, Int(activeFormat.channelCount)) {
                         floatData[ch][frame] = value
                     }
                 }
