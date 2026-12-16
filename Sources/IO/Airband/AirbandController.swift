@@ -228,6 +228,7 @@ final class AirbandController {
         inputKeeper: InputKeeperControlling = InputKeeper(),
         timing: HighStereoTimingConfig = .default,
         volumeConfig: StereoHFPTransitionConfig = .default,
+        volumeArbiter: OutputVolumeArbiter? = nil,
         micAuthorization: @escaping () -> AVAuthorizationStatus = { AVCaptureDevice.authorizationStatus(for: .audio) },
         integratesWithSystem: Bool = true,
         startMonitoring: Bool = true,
@@ -254,7 +255,7 @@ final class AirbandController {
 
         let hwQueue = Self.makeHardwareQueue()
         self.hardwareQueue = hwQueue
-        let volume = StereoHFPVolumeController(hardware: hardware, config: volumeConfig)
+        let volume = StereoHFPVolumeController(hardware: hardware, config: volumeConfig, arbiter: volumeArbiter)
         self.volumeController = volume
         self.engine = HighStereoTransitionEngine(
             hardware: hardware,

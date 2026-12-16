@@ -1061,6 +1061,10 @@ final class AppCoordinator {
         diagnosticLogs.removeAll()
     }
 
+    func recordDiagnosticEvent(_ message: String) {
+        logEvent(message)
+    }
+
     private func logEvent(_ message: String) {
         let timestamp = Self.diagnosticTimestampFormatter.string(from: Date())
         diagnosticLogs.append("[\(timestamp)] \(message)")

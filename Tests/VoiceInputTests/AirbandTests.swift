@@ -694,6 +694,97 @@ final class AirbandVolumeAndHALTests: XCTestCase {
         XCTAssertEqual(mock.levels().left, 0.7, accuracy: 0.001)
         XCTAssertEqual(mock.levels().right, 0.7, accuracy: 0.001)
     }
+
+    func testStereoHFPReleaseDoesNotSyncMediaAttenuatedVolumeToA2DP() {
+        let mock = MockBluetoothAudioHardware()
+        mock.currentProfile = BluetoothAudioProfile.a2dp.rawValue
+        mock.running = false
+        mock.channelVolumes = [1: 0.60, 2: 0.60]
+        mock.virtualMainVolume = 0.60
+        let arbiter = OutputVolumeArbiter(hardware: mock)
+        let controller = StereoHFPVolumeController(hardware: mock, config: Self.idleEntryConfig, arbiter: arbiter)
+
+        controller.prepareForEntry(outputDeviceID: 100)
+        mock.simulateBluetoothdLoudHFPVolumeSpike(left: 0.60, right: 0.60)
+        waitUntil("idle entry restore settles") { !controller.isIdleEntryRestorePending }
+
+        // MediaPlaybackController starts attenuating output volume while in SCO.
+        let lease = arbiter.beginMediaAttenuation(
+            domain: OutputVolumeDomain(deviceID: 100, profile: BluetoothAudioProfile.sco.rawValue),
+            baseVolume: 0.60
+        )
+        _ = arbiter.writeMediaVolume(token: lease.token, domain: lease.domain, volume: 0.10)
+
+        let plan = controller.fadeOutForRelease(outputDeviceID: 100)
+        XCTAssertNil(plan.manualHFPVolume, "Active media attenuation must never be synced back to A2DP")
+
+        mock.lock.withLock {
+            mock.currentProfile = BluetoothAudioProfile.a2dp.rawValue
+            mock.channelVolumes = [1: 0.60, 2: 0.60]
+            mock.virtualMainVolume = 0.60
+        }
+        controller.completeRelease(outputDeviceID: 100, plan: plan)
+        Thread.sleep(forTimeInterval: 0.08)
+
+        XCTAssertEqual(mock.levels().left, 0.60, accuracy: 0.001)
+        XCTAssertEqual(mock.levels().right, 0.60, accuracy: 0.001)
+        arbiter.releaseMediaAttenuation(token: lease.token)
+    }
+
+    func testStereoHFPReleaseNeverSyncsNearZeroVolumeToA2DP() {
+        let mock = MockBluetoothAudioHardware()
+        mock.currentProfile = BluetoothAudioProfile.a2dp.rawValue
+        mock.running = false
+        mock.channelVolumes = [1: 0.55, 2: 0.55]
+        mock.virtualMainVolume = 0.55
+        let arbiter = OutputVolumeArbiter(hardware: mock)
+        let controller = StereoHFPVolumeController(hardware: mock, config: Self.idleEntryConfig, arbiter: arbiter)
+
+        controller.prepareForEntry(outputDeviceID: 100)
+        mock.simulateBluetoothdLoudHFPVolumeSpike(left: 0.55, right: 0.55)
+        waitUntil("idle entry restore settles") { !controller.isIdleEntryRestorePending }
+
+        // Simulate stale near-zero HFP readback (< minimumRestorableVolume) without a media lease.
+        mock.lock.withLock {
+            mock.channelVolumes = [1: 0.0, 2: 0.0]
+            mock.virtualMainVolume = 0.0
+        }
+        let plan = controller.fadeOutForRelease(outputDeviceID: 100)
+        XCTAssertNil(plan.manualHFPVolume, "Near-zero HFP volume must never be synced to A2DP")
+
+        mock.lock.withLock {
+            mock.currentProfile = BluetoothAudioProfile.a2dp.rawValue
+            mock.channelVolumes = [1: 0.55, 2: 0.55]
+            mock.virtualMainVolume = 0.55
+        }
+        controller.completeRelease(outputDeviceID: 100, plan: plan)
+        Thread.sleep(forTimeInterval: 0.08)
+
+        XCTAssertEqual(mock.levels().left, 0.55, accuracy: 0.001)
+        XCTAssertEqual(mock.levels().right, 0.55, accuracy: 0.001)
+    }
+
+    func testStereoHFPEntrySnapshotsArbiterBaseVolumeDuringActiveMediaFade() {
+        let mock = MockBluetoothAudioHardware()
+        mock.currentProfile = BluetoothAudioProfile.a2dp.rawValue
+        mock.running = false
+        mock.channelVolumes = [1: 0.08, 2: 0.08]
+        mock.virtualMainVolume = 0.08
+        let arbiter = OutputVolumeArbiter(hardware: mock)
+        let lease = arbiter.beginMediaAttenuation(
+            domain: OutputVolumeDomain(deviceID: 100, profile: BluetoothAudioProfile.a2dp.rawValue),
+            baseVolume: 0.65
+        )
+
+        let controller = StereoHFPVolumeController(hardware: mock, config: Self.idleEntryConfig, arbiter: arbiter)
+        controller.prepareForEntry(outputDeviceID: 100)
+        mock.simulateBluetoothdLoudHFPVolumeSpike(left: 0.02, right: 0.02)
+        waitUntil("idle entry restores arbiter baseVolume") { !controller.isIdleEntryRestorePending }
+
+        XCTAssertEqual(mock.levels().left, 0.65, accuracy: 0.001)
+        XCTAssertEqual(mock.levels().right, 0.65, accuracy: 0.001)
+        arbiter.releaseMediaAttenuation(token: lease.token)
+    }
 }
 
 // MARK: - Transition & Controller Tests

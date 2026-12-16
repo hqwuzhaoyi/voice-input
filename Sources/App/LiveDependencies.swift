@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 
 @MainActor
 extension AppCoordinator {
@@ -9,15 +10,29 @@ extension AppCoordinator {
         let initialSettings = settingsStore.load()
         let soundPlayer = SoundFeedbackPlayer()
         let inputKeeper = InputKeeper()
-        let airband = AirbandController(inputKeeper: inputKeeper, initialSettings: initialSettings)
+        let volumeArbiter = OutputVolumeArbiter(hardware: CoreAudioBluetoothHardware.shared)
+        let airband = AirbandController(
+            inputKeeper: inputKeeper,
+            volumeArbiter: volumeArbiter,
+            initialSettings: initialSettings
+        )
         let audioService = AudioRecordingService(
             sharedInputKeeper: inputKeeper,
             fallbackPreparationHandler: { [weak airband] in
                 await airband?.prepareForFallbackCapture()
             }
         )
+        let coordinatorLogBox = OSAllocatedUnfairLock<(@Sendable (String) -> Void)?>(initialState: nil)
+        let mediaController = MediaPlaybackController(
+            volumeController: volumeArbiter,
+            diagnosticLogger: { message in
+                AirbandEventLog.shared.log("[MediaVolume] \(message)")
+                let forwarder = coordinatorLogBox.withLock { $0 }
+                forwarder?(message)
+            }
+        )
 
-        return AppCoordinator(
+        let coordinator = AppCoordinator(
             audioService: audioService,
             hotkeyService: HotkeyMonitorService(settings: initialSettings),
             pasteController: PasteController(),
@@ -28,7 +43,7 @@ extension AppCoordinator {
             settingsStore: settingsStore,
             historyStore: HistoryStore(),
             airband: airband,
-            mediaController: MediaPlaybackController(),
+            mediaController: mediaController,
             updateService: GitHubUpdateService(),
             onTerminateForUpdate: { NSApplication.shared.terminate(nil) },
             onSoundStart: { soundPlayer.playStart() },
@@ -40,6 +55,14 @@ extension AppCoordinator {
             requestInputMonitoring: { SystemPermissions.requestInputMonitoringPrompt() },
             openSystemSettings: { kind in SystemPermissions.openSystemSettings(for: kind) }
         )
+        coordinatorLogBox.withLock {
+            $0 = { [weak coordinator] message in
+                Task { @MainActor in
+                    coordinator?.recordDiagnosticEvent(message)
+                }
+            }
+        }
+        return coordinator
     }
 
     /// Lightweight in-memory coordinator used when hosted by `XCTest` so unit test startup

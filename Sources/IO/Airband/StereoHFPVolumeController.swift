@@ -7,6 +7,7 @@ import Foundation
 /// What `fadeOutForRelease` learned before btfo=0, handed back to `completeRelease`.
 struct StereoHFPReleasePlan: Sendable {
     let generation: UInt64
+    let fencingToken: VolumeFencingToken
     let manualHFPVolume: Float?
     let isAlive: Bool
 }
@@ -46,11 +47,13 @@ struct StereoHFPTransitionConfig: Sendable {
 /// - Syncs manual user volume adjustments in Stereo HFP back to A2DP on exit.
 final class StereoHFPVolumeController: @unchecked Sendable {
     private let hardware: BluetoothAudioHardwareProviding
+    private let arbiter: OutputVolumeArbiter
     private let config: StereoHFPTransitionConfig
     private let queue = DispatchQueue(label: "com.shawn.voiceinput.airband.stereoHFPVolume", qos: .userInitiated)
     private let listenerQueue = DispatchQueue(label: "com.shawn.voiceinput.airband.volumeListeners", qos: .userInitiated)
 
     private var generation: UInt64 = 0
+    private var fencingToken = VolumeFencingToken(value: 0)
     private var activeOutputID: AudioDeviceID = 0
     private var savedA2DPVolume: Float?
     private var settledSCOLevel: Float?
@@ -79,10 +82,12 @@ final class StereoHFPVolumeController: @unchecked Sendable {
 
     init(
         hardware: BluetoothAudioHardwareProviding = CoreAudioBluetoothHardware.shared,
-        config: StereoHFPTransitionConfig = .default
+        config: StereoHFPTransitionConfig = .default,
+        arbiter: OutputVolumeArbiter? = nil
     ) {
         self.hardware = hardware
         self.config = config
+        self.arbiter = arbiter ?? OutputVolumeArbiter(hardware: hardware)
     }
 
     /// Call on a background queue immediately before sending `btfo = 1`.
@@ -91,6 +96,8 @@ final class StereoHFPVolumeController: @unchecked Sendable {
             guard outputDeviceID != 0 else { return }
             generation &+= 1
             let gen = generation
+            let token = arbiter.issueStereoHFPToken()
+            fencingToken = token
             cancelPendingWorkLocked()
 
             activeOutputID = outputDeviceID
@@ -118,7 +125,8 @@ final class StereoHFPVolumeController: @unchecked Sendable {
                     deviceID: outputDeviceID,
                     expectedProfile: BluetoothAudioProfile.sco.rawValue,
                     preferredVolume: savedA2DPVolume,
-                    expectedGen: gen
+                    expectedGen: gen,
+                    token: token
                 )
                 return
             }
@@ -126,16 +134,21 @@ final class StereoHFPVolumeController: @unchecked Sendable {
             guard isPlaying else {
                 // The normal path: btfo=1 is only sent while output IO is idle. bluetoothd brings SCO up at
                 // its cached HFP volume (near 0 if the last release faded out), so put the A2DP level back.
-                beginIdleEntryRestoreLocked(deviceID: outputDeviceID, target: targetVolume, generation: gen)
+                beginIdleEntryRestoreLocked(
+                    deviceID: outputDeviceID,
+                    target: targetVolume,
+                    generation: gen,
+                    token: token
+                )
                 return
             }
 
             // Hold Stereo HFP clamped at 0 while bluetoothd pushes its cached HFP volume during bringup.
             awaitingEntryFadeIn = true
-            installEntryClampListenersLocked(deviceID: outputDeviceID, expectedGen: gen)
+            installEntryClampListenersLocked(deviceID: outputDeviceID, expectedGen: gen, token: token)
 
             let work = DispatchWorkItem { [weak self] in
-                self?.performEntryFadeInLocked(deviceID: outputDeviceID, expectedGen: gen)
+                self?.performEntryFadeInLocked(deviceID: outputDeviceID, expectedGen: gen, token: token)
             }
             entryFadeWorkItem = work
             queue.asyncAfter(deadline: .now() + config.entrySettleDelay, execute: work)
@@ -147,7 +160,11 @@ final class StereoHFPVolumeController: @unchecked Sendable {
     func applySavedVolumeForIdleEntry(outputDeviceID: AudioDeviceID) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.handleIdleRestoreEventLocked(deviceID: outputDeviceID, expectedGen: self.generation)
+            self.handleIdleRestoreEventLocked(
+                deviceID: outputDeviceID,
+                expectedGen: self.generation,
+                token: self.fencingToken
+            )
         }
     }
 
@@ -193,8 +210,11 @@ final class StereoHFPVolumeController: @unchecked Sendable {
     private func fadeOutLocked(outputDeviceID: AudioDeviceID) -> StereoHFPReleasePlan {
         generation &+= 1
         let gen = generation
-        // Mid-bringup volume belongs to bluetoothd/us, not the user, unless they already took over.
-        let wasClamped = awaitingEntryFadeIn || (idleRestore.map { !$0.userTookOver } ?? false)
+        let token = arbiter.issueStereoHFPToken()
+        fencingToken = token
+        let mediaAttenuating = arbiter.hasActiveMediaAttenuation(for: outputDeviceID)
+        // Mid-bringup or active media attenuation belongs to bluetoothd/MediaPlaybackController, not manual HFP changes.
+        let wasClamped = awaitingEntryFadeIn || mediaAttenuating || (idleRestore.map { !$0.userTookOver } ?? false)
         awaitingEntryFadeIn = false
         idleRestore = nil
         cancelPendingWorkLocked()
@@ -209,17 +229,19 @@ final class StereoHFPVolumeController: @unchecked Sendable {
             userBalanceWasCentered = SystemAudioVolume.isBalanceCentered(hardware: hardware, deviceID: outputDeviceID)
         }
 
-        // Only treat HFP volume as a manual user change if we finished entering and weren't clamped/faded
+        // Only treat HFP volume as a manual user change if we finished entering, weren't clamped/faded,
+        // and the HFP reading is above the minimum restorable threshold.
         var manualHFPVolume: Float?
-        if let cur = currentVolume, isInSCO, !isFadedOut, !wasClamped {
+        if let cur = currentVolume,
+           isInSCO,
+           !isFadedOut,
+           !wasClamped,
+           cur >= config.minimumRestorableVolume {
             let reference = settledSCOLevel ?? savedA2DPVolume
             if let reference, abs(cur - reference) > 0.025 {
                 manualHFPVolume = cur
                 syncVolumeToA2DP = true
-                // A near-zero level would make the next entry restore silence; keep the last audible one.
-                if cur >= config.minimumRestorableVolume {
-                    savedA2DPVolume = cur
-                }
+                savedA2DPVolume = cur
             }
         }
 
@@ -235,8 +257,8 @@ final class StereoHFPVolumeController: @unchecked Sendable {
 
             for step in 1...steps {
                 if Date() >= deadline {
-                    _ = SystemAudioVolume.setOutputVolume(
-                        hardware: hardware,
+                    _ = arbiter.writeStereoHFPVolume(
+                        token: token,
                         deviceID: outputDeviceID,
                         volume: 0,
                         expectedProfile: BluetoothAudioProfile.sco.rawValue
@@ -246,8 +268,8 @@ final class StereoHFPVolumeController: @unchecked Sendable {
                 let frac = Float(step) / Float(steps)
                 let eased = 0.5 * (1.0 - cosf(frac * .pi))
                 let level = max(0, startVol * (1.0 - eased))
-                _ = SystemAudioVolume.setOutputVolume(
-                    hardware: hardware,
+                _ = arbiter.writeStereoHFPVolume(
+                    token: token,
                     deviceID: outputDeviceID,
                     volume: level,
                     expectedProfile: BluetoothAudioProfile.sco.rawValue
@@ -261,7 +283,12 @@ final class StereoHFPVolumeController: @unchecked Sendable {
             }
         }
 
-        return StereoHFPReleasePlan(generation: gen, manualHFPVolume: manualHFPVolume, isAlive: isAlive)
+        return StereoHFPReleasePlan(
+            generation: gen,
+            fencingToken: token,
+            manualHFPVolume: manualHFPVolume,
+            isAlive: isAlive
+        )
     }
 
     private func completeReleaseLocked(outputDeviceID: AudioDeviceID, plan: StereoHFPReleasePlan) {
@@ -275,6 +302,7 @@ final class StereoHFPVolumeController: @unchecked Sendable {
                 deviceID: outputDeviceID,
                 targetVolume: volToSync,
                 expectedGen: plan.generation,
+                token: plan.fencingToken,
                 startedAt: Date()
             )
         } else {
@@ -286,7 +314,8 @@ final class StereoHFPVolumeController: @unchecked Sendable {
                     deviceID: outputDeviceID,
                     expectedProfile: BluetoothAudioProfile.a2dp.rawValue,
                     preferredVolume: targetA2DPVol,
-                    expectedGen: plan.generation
+                    expectedGen: plan.generation,
+                    token: plan.fencingToken
                 )
             }
         }
@@ -296,6 +325,7 @@ final class StereoHFPVolumeController: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             self.generation &+= 1
+            self.fencingToken = self.arbiter.issueStereoHFPToken()
             self.awaitingEntryFadeIn = false
             self.idleRestore = nil
             self.cancelPendingWorkLocked()
@@ -311,6 +341,11 @@ final class StereoHFPVolumeController: @unchecked Sendable {
     // MARK: - Private (queue-confined)
 
     private func snapshotSavedVolumeLocked(deviceID: AudioDeviceID) {
+        if let authoritative = arbiter.authoritativeBaseVolume(for: deviceID),
+           authoritative >= config.minimumRestorableVolume {
+            savedA2DPVolume = authoritative
+            return
+        }
         guard let vol = readStableVolumeLocked(deviceID: deviceID) else { return }
         if vol >= config.minimumRestorableVolume {
             savedA2DPVolume = vol
@@ -323,25 +358,30 @@ final class StereoHFPVolumeController: @unchecked Sendable {
 
     // MARK: Idle entry restore
 
-    private func beginIdleEntryRestoreLocked(deviceID: AudioDeviceID, target: Float, generation gen: UInt64) {
+    private func beginIdleEntryRestoreLocked(
+        deviceID: AudioDeviceID,
+        target: Float,
+        generation gen: UInt64,
+        token: VolumeFencingToken
+    ) {
         idleRestore = IdleEntryRestore(target: target)
         installVolumeListenersLocked(deviceID: deviceID) { [weak self] in
-            self?.handleIdleRestoreEventLocked(deviceID: deviceID, expectedGen: gen)
+            self?.handleIdleRestoreEventLocked(deviceID: deviceID, expectedGen: gen, token: token)
         }
 
         let delays = config.idleEntryReassertDelays.sorted()
         guard let last = delays.last else {
             scheduleIdleRestoreWorkLocked(after: config.entrySettleDelay) { [weak self] in
-                self?.finishIdleEntryRestoreLocked(deviceID: deviceID, expectedGen: gen)
+                self?.finishIdleEntryRestoreLocked(deviceID: deviceID, expectedGen: gen, token: token)
             }
             return
         }
         for delay in delays {
             scheduleIdleRestoreWorkLocked(after: delay) { [weak self] in
                 guard let self else { return }
-                self.handleIdleRestoreEventLocked(deviceID: deviceID, expectedGen: gen)
+                self.handleIdleRestoreEventLocked(deviceID: deviceID, expectedGen: gen, token: token)
                 if delay == last {
-                    self.finishIdleEntryRestoreLocked(deviceID: deviceID, expectedGen: gen)
+                    self.finishIdleEntryRestoreLocked(deviceID: deviceID, expectedGen: gen, token: token)
                 }
             }
         }
@@ -354,7 +394,11 @@ final class StereoHFPVolumeController: @unchecked Sendable {
     }
 
     /// Runs on every 'avcp'/volume change, the 'tsco' hook, and each re-assert tick during an idle entry.
-    private func handleIdleRestoreEventLocked(deviceID: AudioDeviceID, expectedGen: UInt64) {
+    private func handleIdleRestoreEventLocked(
+        deviceID: AudioDeviceID,
+        expectedGen: UInt64,
+        token: VolumeFencingToken
+    ) {
         guard generation == expectedGen, var restore = idleRestore, !restore.userTookOver else { return }
         guard hardware.isAlive(deviceID),
               hardware.currentAudioProfile(deviceID) == BluetoothAudioProfile.sco.rawValue
@@ -376,7 +420,7 @@ final class StereoHFPVolumeController: @unchecked Sendable {
                         restore.target, offTarget.map { String(format: "%.2f", $0) }.joined(separator: "/"), deviceID
                     )
                 )
-                writeIdleRestoreTargetLocked(deviceID: deviceID, target: restore.target)
+                writeIdleRestoreTargetLocked(deviceID: deviceID, target: restore.target, token: token)
             }
             return
         }
@@ -394,7 +438,7 @@ final class StereoHFPVolumeController: @unchecked Sendable {
                 restore.staleLevels.append(contentsOf: offTarget)
                 idleRestore = restore
             }
-            writeIdleRestoreTargetLocked(deviceID: deviceID, target: restore.target)
+            writeIdleRestoreTargetLocked(deviceID: deviceID, target: restore.target, token: token)
         } else {
             restore.userTookOver = true
             idleRestore = restore
@@ -405,16 +449,20 @@ final class StereoHFPVolumeController: @unchecked Sendable {
         }
     }
 
-    private func writeIdleRestoreTargetLocked(deviceID: AudioDeviceID, target: Float) {
-        _ = SystemAudioVolume.setOutputVolume(
-            hardware: hardware,
+    private func writeIdleRestoreTargetLocked(deviceID: AudioDeviceID, target: Float, token: VolumeFencingToken) {
+        _ = arbiter.writeStereoHFPVolume(
+            token: token,
             deviceID: deviceID,
             volume: target,
             expectedProfile: BluetoothAudioProfile.sco.rawValue
         )
     }
 
-    private func finishIdleEntryRestoreLocked(deviceID: AudioDeviceID, expectedGen: UInt64) {
+    private func finishIdleEntryRestoreLocked(
+        deviceID: AudioDeviceID,
+        expectedGen: UInt64,
+        token: VolumeFencingToken
+    ) {
         guard generation == expectedGen, let restore = idleRestore else { return }
         // 'tsco' arrived late (or just now): keep watching until bluetoothd's spike window after it has passed.
         let sinceTSCO = restore.appliedAt.map { Date().timeIntervalSince($0) } ?? 0
@@ -422,8 +470,8 @@ final class StereoHFPVolumeController: @unchecked Sendable {
            restore.appliedAt == nil || sinceTSCO < config.idleEntrySpikeWindow,
            Date().timeIntervalSince(restore.startedAt) < config.volumeSyncTimeout {
             scheduleIdleRestoreWorkLocked(after: config.volumeSyncInterval) { [weak self] in
-                self?.handleIdleRestoreEventLocked(deviceID: deviceID, expectedGen: expectedGen)
-                self?.finishIdleEntryRestoreLocked(deviceID: deviceID, expectedGen: expectedGen)
+                self?.handleIdleRestoreEventLocked(deviceID: deviceID, expectedGen: expectedGen, token: token)
+                self?.finishIdleEntryRestoreLocked(deviceID: deviceID, expectedGen: expectedGen, token: token)
             }
             return
         }
@@ -439,7 +487,8 @@ final class StereoHFPVolumeController: @unchecked Sendable {
                 deviceID: deviceID,
                 expectedProfile: BluetoothAudioProfile.sco.rawValue,
                 preferredVolume: restore.target,
-                expectedGen: expectedGen
+                expectedGen: expectedGen,
+                token: token
             )
         }
     }
@@ -487,13 +536,21 @@ final class StereoHFPVolumeController: @unchecked Sendable {
         }
     }
 
-    private func installEntryClampListenersLocked(deviceID: AudioDeviceID, expectedGen: UInt64) {
+    private func installEntryClampListenersLocked(
+        deviceID: AudioDeviceID,
+        expectedGen: UInt64,
+        token: VolumeFencingToken
+    ) {
         installVolumeListenersLocked(deviceID: deviceID) { [weak self] in
-            self?.clampEntryVolumeIfNeededLocked(deviceID: deviceID, expectedGen: expectedGen)
+            self?.clampEntryVolumeIfNeededLocked(deviceID: deviceID, expectedGen: expectedGen, token: token)
         }
     }
 
-    private func clampEntryVolumeIfNeededLocked(deviceID: AudioDeviceID, expectedGen: UInt64) {
+    private func clampEntryVolumeIfNeededLocked(
+        deviceID: AudioDeviceID,
+        expectedGen: UInt64,
+        token: VolumeFencingToken
+    ) {
         guard generation == expectedGen, awaitingEntryFadeIn else { return }
         guard hardware.isAlive(deviceID),
               hardware.currentAudioProfile(deviceID) == BluetoothAudioProfile.sco.rawValue else {
@@ -504,8 +561,8 @@ final class StereoHFPVolumeController: @unchecked Sendable {
         let right = hardware.getChannelVolume(deviceID, element: 2) ?? 0
         let main = hardware.getVirtualMainVolume(deviceID) ?? 0
         if left > 0.002 || right > 0.002 || main > 0.002 {
-            _ = SystemAudioVolume.setOutputVolume(
-                hardware: hardware,
+            _ = arbiter.writeStereoHFPVolume(
+                token: token,
                 deviceID: deviceID,
                 volume: 0,
                 expectedProfile: BluetoothAudioProfile.sco.rawValue
@@ -513,7 +570,11 @@ final class StereoHFPVolumeController: @unchecked Sendable {
         }
     }
 
-    private func performEntryFadeInLocked(deviceID: AudioDeviceID, expectedGen: UInt64) {
+    private func performEntryFadeInLocked(
+        deviceID: AudioDeviceID,
+        expectedGen: UInt64,
+        token: VolumeFencingToken
+    ) {
         guard generation == expectedGen else { return }
         awaitingEntryFadeIn = false
         entryFadeWorkItem = nil
@@ -535,8 +596,8 @@ final class StereoHFPVolumeController: @unchecked Sendable {
         let steps = max(config.entryFadeInSteps, 1)
         let stepInterval = config.entryFadeInDuration / Double(steps)
 
-        _ = SystemAudioVolume.setOutputVolume(
-            hardware: hardware,
+        _ = arbiter.writeStereoHFPVolume(
+            token: token,
             deviceID: deviceID,
             volume: 0,
             expectedProfile: BluetoothAudioProfile.sco.rawValue
@@ -547,8 +608,8 @@ final class StereoHFPVolumeController: @unchecked Sendable {
             let frac = Float(step) / Float(steps)
             let eased = sinf(frac * (.pi * 0.5))
             let level = targetVol * eased
-            let ok = SystemAudioVolume.setOutputVolume(
-                hardware: hardware,
+            let ok = arbiter.writeStereoHFPVolume(
+                token: token,
                 deviceID: deviceID,
                 volume: level,
                 expectedProfile: BluetoothAudioProfile.sco.rawValue
@@ -560,8 +621,8 @@ final class StereoHFPVolumeController: @unchecked Sendable {
         }
 
         // Final exact write to ensure both L & R settle at exact targetVol
-        _ = SystemAudioVolume.setOutputVolume(
-            hardware: hardware,
+        _ = arbiter.writeStereoHFPVolume(
+            token: token,
             deviceID: deviceID,
             volume: targetVol,
             expectedProfile: BluetoothAudioProfile.sco.rawValue
@@ -572,7 +633,8 @@ final class StereoHFPVolumeController: @unchecked Sendable {
             deviceID: deviceID,
             expectedProfile: BluetoothAudioProfile.sco.rawValue,
             preferredVolume: targetVol,
-            expectedGen: expectedGen
+            expectedGen: expectedGen,
+            token: token
         )
     }
 
@@ -591,14 +653,15 @@ final class StereoHFPVolumeController: @unchecked Sendable {
         deviceID: AudioDeviceID,
         targetVolume: Float,
         expectedGen: UInt64,
+        token: VolumeFencingToken,
         startedAt: Date
     ) {
         guard generation == expectedGen else { return }
         guard hardware.isAlive(deviceID) else { return }
 
         if hardware.currentAudioProfile(deviceID) == BluetoothAudioProfile.a2dp.rawValue {
-            if SystemAudioVolume.setOutputVolume(
-                hardware: hardware,
+            if arbiter.writeStereoHFPVolume(
+                token: token,
                 deviceID: deviceID,
                 volume: targetVolume,
                 expectedProfile: BluetoothAudioProfile.a2dp.rawValue
@@ -615,7 +678,8 @@ final class StereoHFPVolumeController: @unchecked Sendable {
                 deviceID: deviceID,
                 expectedProfile: BluetoothAudioProfile.a2dp.rawValue,
                 preferredVolume: targetVolume,
-                expectedGen: expectedGen
+                expectedGen: expectedGen,
+                token: token
             )
             return
         }
@@ -630,6 +694,7 @@ final class StereoHFPVolumeController: @unchecked Sendable {
                 deviceID: deviceID,
                 targetVolume: targetVolume,
                 expectedGen: expectedGen,
+                token: token,
                 startedAt: startedAt
             )
         }
@@ -641,14 +706,15 @@ final class StereoHFPVolumeController: @unchecked Sendable {
         deviceID: AudioDeviceID,
         expectedProfile: UInt32,
         preferredVolume: Float?,
-        expectedGen: UInt64
+        expectedGen: UInt64,
+        token: VolumeFencingToken
     ) {
         guard userBalanceWasCentered else { return }
         for delay in config.rebalanceCheckDelays {
             let item = DispatchWorkItem { [weak self] in
                 guard let self, self.generation == expectedGen else { return }
-                _ = SystemAudioVolume.rebalanceIfDrifted(
-                    hardware: self.hardware,
+                _ = self.arbiter.rebalanceStereoHFPIfDrifted(
+                    token: token,
                     deviceID: deviceID,
                     expectedProfile: expectedProfile,
                     preferredVolume: preferredVolume
