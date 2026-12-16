@@ -8,6 +8,7 @@ struct FloatingHUDView: View {
 
     private enum HUDVisualPhase: Equatable {
         case idle
+        case starting(locked: Bool)
         case recordingCompact(locked: Bool)
         case recordingWithTranscript(locked: Bool)
         case processing(isPolishing: Bool)
@@ -19,6 +20,8 @@ struct FloatingHUDView: View {
         switch coordinator.hudState {
         case .idle:
             return .idle
+        case .starting(let locked):
+            return .starting(locked: locked)
         case .recording(let locked, _, let liveTranscript):
             let hasText = !liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             return hasText ? .recordingWithTranscript(locked: locked) : .recordingCompact(locked: locked)
@@ -41,6 +44,10 @@ struct FloatingHUDView: View {
             switch coordinator.hudState {
             case .idle:
                 EmptyView()
+
+            case .starting(let locked):
+                startingCapsule(locked: locked)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
 
             case .recording(let locked, _, let liveTranscript):
                 recordingCapsule(locked: locked, liveTranscript: liveTranscript)
@@ -66,7 +73,42 @@ struct FloatingHUDView: View {
         .animation(.spring(response: 0.24, dampingFraction: 0.86), value: visualPhase)
     }
 
-    // MARK: - Recording State
+    // MARK: - Starting & Recording State
+
+    private func startingCapsule(locked: Bool) -> some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+                .colorScheme(.dark)
+            WaveformBarsView(levels: Array(repeating: 0.06, count: 9))
+            if locked {
+                Button {
+                    Task { await coordinator.cancelRecording() }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(Color.white.opacity(0.76))
+                        .frame(width: 22, height: 22)
+                        .background(
+                            Circle()
+                                .fill(Color.white.opacity(0.11))
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("取消 (Esc)")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            Capsule(style: .circular)
+                .fill(VoiceInputTheme.hudSurface)
+        )
+        .overlay(
+            Capsule(style: .circular)
+                .strokeBorder(VoiceInputTheme.hudRim, lineWidth: 1)
+        )
+    }
 
     @ViewBuilder
     private func recordingCapsule(locked: Bool, liveTranscript: String) -> some View {

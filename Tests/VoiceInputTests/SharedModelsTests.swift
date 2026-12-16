@@ -133,9 +133,16 @@ final class SharedModelsTests: XCTestCase {
         XCTAssertEqual(legacyDecoded.deliveryOutcome, .pasted)
 
         let now = Date()
+        let startingHold = HUDState.starting(locked: false)
+        let startingLocked = HUDState.starting(locked: true)
+        XCTAssertEqual(startingHold, .starting(locked: false))
+        XCTAssertNotEqual(startingHold, startingLocked)
+        XCTAssertNotEqual(startingHold, .idle)
+
         let recordingDefault = HUDState.recording(locked: true, startedAt: now)
         let recordingExplicit = HUDState.recording(locked: true, startedAt: now, liveTranscript: "")
         XCTAssertEqual(recordingDefault, recordingExplicit)
+        XCTAssertNotEqual(startingLocked, recordingDefault)
         XCTAssertEqual(
             HUDState.recording(locked: false, startedAt: now, liveTranscript: "你好"),
             HUDState.recording(locked: false, startedAt: now, liveTranscript: "你好")

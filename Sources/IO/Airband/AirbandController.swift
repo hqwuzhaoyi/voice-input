@@ -200,6 +200,7 @@ final class AirbandController {
     @ObservationIgnored private var lastAttemptedKeeperInputID: AudioDeviceID = 0
     @ObservationIgnored private var lowStereoRecoveryUsed = false
     @ObservationIgnored private var lowStereoLoggedForGeneration: UInt64?
+    @ObservationIgnored private var postRecordingRecoveryTask: Task<Void, Never>?
 
     @ObservationIgnored private var discoveryInFlight = false
     @ObservationIgnored private var discoveryPending = false
@@ -496,7 +497,32 @@ final class AirbandController {
     func beginRecordingSession() {
         isRecordingActive = true
         cancelAudioPauseRecheck()
+        cancelPostRecordingRecovery()
         engine.setRecordingActive(true)
+    }
+
+    /// Suppresses deferred Airband recovery/keeper starts, releases any active `InputKeeper` hold,
+    /// and drains `hardwareQueue` off the main actor before `AudioRecordingService` falls back to `AVAudioEngine`.
+    func prepareForFallbackCapture() async {
+        isRecordingActive = true
+        cancelAudioPauseRecheck()
+        cancelPostRecordingRecovery()
+        isKeeperHolding = false
+        keeperStartInFlight = false
+        lastAttemptedKeeperInputID = 0
+        if engageInFlight {
+            bumpGeneration()
+            engageInFlight = false
+        }
+        recomputeState()
+
+        let engineRef = engine
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInteractive).async {
+                engineRef.prepareForFallbackCapture()
+                continuation.resume()
+            }
+        }
     }
 
     func endRecordingSession() {
@@ -504,12 +530,40 @@ final class AirbandController {
         engine.setRecordingActive(false)
         lastAttemptedKeeperInputID = 0
         guard isMonitoringActive else { return }
+
+        let delay = timing.postRecordingRecoveryDelay
+        guard delay > 0 else {
+            performPostRecordingRecovery()
+            return
+        }
+
+        cancelPostRecordingRecovery()
+        postRecordingRecoveryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.postRecordingRecoveryTask = nil
+            guard !self.isRecordingActive else { return }
+            self.performPostRecordingRecovery()
+        }
+    }
+
+    private func performPostRecordingRecovery() {
+        guard isMonitoringActive, !isRecordingActive else { return }
         if isEnabled && prewarmMic && activeBtfoDeviceID != 0 && !isKeeperHolding && !engageInFlight && !isPausedForSystemEvent {
             startKeeperForCurrentDevice()
         }
-        if pendingAudioPauseDeviceID != 0 && isEnabled && !isPausedForSystemEvent {
+        if isEnabled && !isPausedForSystemEvent && (pendingAudioPauseDeviceID != 0 || selectedHeadset?.isLowStereo == true) {
             refreshDevices()
         }
+    }
+
+    private var isPostRecordingRecoveryDeferred: Bool {
+        postRecordingRecoveryTask != nil
+    }
+
+    private func cancelPostRecordingRecovery() {
+        postRecordingRecoveryTask?.cancel()
+        postRecordingRecoveryTask = nil
     }
 
     func copyDiagnosticsLog() {
@@ -531,6 +585,7 @@ final class AirbandController {
         AirbandEventLog.shared.log("App terminating; cleaning up Stereo HFP")
         bumpGeneration()
         cancelAudioPauseRecheck()
+        cancelPostRecordingRecovery()
         let inputID = activeInputDeviceID
         activeBtfoDeviceID = 0
         activeInputDeviceID = 0
@@ -679,18 +734,22 @@ final class AirbandController {
             && !isKeeperHolding
             && !keeperStartInFlight
             && !isRecordingActive
+            && !isPostRecordingRecoveryDeferred
             && micAuthStatus == .authorized
             && (headset.inputDeviceID ?? 0) != 0
             && headset.inputDeviceID != lastAttemptedKeeperInputID
 
-        if (keeperDeferredUntilSCO || needsLateKeeperStart) && headset.isInSCO && !engageInFlight {
+        if (keeperDeferredUntilSCO || needsLateKeeperStart)
+            && headset.isInSCO
+            && !engageInFlight
+            && !isPostRecordingRecoveryDeferred {
             keeperDeferredUntilSCO = false
             if prewarmMic && !isRecordingActive {
                 startKeeperForCurrentDevice()
             }
         }
 
-        if !isRecordingActive {
+        if !isRecordingActive && !isPostRecordingRecoveryDeferred {
             recoverFromLowStereoIfNeeded(headset)
         }
         recomputeState()
@@ -774,6 +833,7 @@ final class AirbandController {
         pendingDeviceID = 0
         pendingAudioPauseDeviceID = 0
         cancelAudioPauseRecheck()
+        cancelPostRecordingRecovery()
         if isEnabled {
             lowStereoRecoveryUsed = false
             engageIfPossible()
@@ -922,6 +982,7 @@ final class AirbandController {
         pendingDeviceID = 0
         pendingAudioPauseDeviceID = 0
         cancelAudioPauseRecheck()
+        cancelPostRecordingRecovery()
         keeperDeferredUntilSCO = false
         keeperStartInFlight = false
         lastAttemptedKeeperInputID = 0

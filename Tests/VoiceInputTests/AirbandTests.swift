@@ -723,6 +723,7 @@ final class HighStereoTransitionTests: XCTestCase {
         var timing = HighStereoTimingConfig.default
         timing.audioPauseRecheckDelay = 0.03
         timing.postEngageRefreshDelays = []
+        timing.postRecordingRecoveryDelay = 0.05
         return timing
     }
 
@@ -1080,6 +1081,86 @@ final class HighStereoTransitionTests: XCTestCase {
             controller.isKeeperHolding && self.keeper.isHolding
         }
         XCTAssertEqual(hardware.btfoWrites, [1])
+        controller.shutdownForTermination()
+    }
+
+    func testEndRecordingSessionDebouncesKeeperAndLowStereoRecoveryAndCancelsOnNextBeginRecording() async throws {
+        var timing = Self.timing
+        timing.postRecordingRecoveryDelay = 0.25
+
+        var settings = AppSettings.default
+        settings.airbandEnabled = false
+        settings.airbandAutoEnableOnConnect = false
+        settings.airbandPrewarmMic = false
+
+        let controller = AirbandController(
+            hardware: hardware,
+            inputKeeper: keeper,
+            timing: timing,
+            volumeConfig: Self.fastVolumeConfig,
+            micAuthorization: { .authorized },
+            integratesWithSystem: false,
+            startMonitoring: true,
+            hidLister: FakeHIDLister(),
+            initialSettings: settings
+        )
+        try await waitUntilAsync("first device scan") { controller.selectedHeadset != nil }
+
+        controller.isEnabled = true
+        try await waitUntilAsync("engaged without keeper") {
+            controller.state == .activeHighStereo && !self.keeper.isHolding
+        }
+
+        // Toggle prewarm during recording and verify endRecordingSession debounces keeper start.
+        controller.beginRecordingSession()
+        controller.prewarmMic = true
+        controller.endRecordingSession()
+
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertFalse(keeper.isHolding, "Post-recording recovery must stay debounced inside the cooldown window")
+
+        // Starting another recording inside the debounce window cancels pending keeper/btfo recovery.
+        controller.beginRecordingSession()
+        try await Task.sleep(for: .milliseconds(220))
+        XCTAssertFalse(keeper.isHolding, "Pending recovery must remain cancelled while next recording is active")
+
+        // After the next recording ends without interruption, recovery executes once debounce elapses.
+        controller.endRecordingSession()
+        try await waitUntilAsync("keeper starts after debounce expires") {
+            controller.isKeeperHolding && self.keeper.isHolding
+        }
+        controller.shutdownForTermination()
+    }
+
+    func testPrepareForFallbackCaptureStopsKeeperAndDrainsHardwareQueue() async throws {
+        var settings = AppSettings.default
+        settings.airbandEnabled = false
+        settings.airbandAutoEnableOnConnect = false
+        settings.airbandPrewarmMic = true
+
+        let controller = AirbandController(
+            hardware: hardware,
+            inputKeeper: keeper,
+            timing: Self.timing,
+            volumeConfig: Self.fastVolumeConfig,
+            micAuthorization: { .authorized },
+            integratesWithSystem: false,
+            startMonitoring: true,
+            hidLister: FakeHIDLister(),
+            initialSettings: settings
+        )
+        try await waitUntilAsync("first device scan") { controller.selectedHeadset != nil }
+
+        controller.isEnabled = true
+        try await waitUntilAsync("engaged with keeper holding") {
+            controller.state == .activeHighStereo && controller.isKeeperHolding && self.keeper.isHolding
+        }
+
+        await controller.prepareForFallbackCapture()
+
+        XCTAssertFalse(controller.isKeeperHolding)
+        XCTAssertFalse(keeper.isHolding)
+        XCTAssertTrue(hardware.recordedEvents.contains("keeper.stop"))
         controller.shutdownForTermination()
     }
 

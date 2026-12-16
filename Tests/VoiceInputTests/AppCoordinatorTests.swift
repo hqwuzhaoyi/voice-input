@@ -499,6 +499,218 @@ final class AppCoordinatorTests: XCTestCase {
         XCTAssertLessThan(startDelay, 0.04)
         XCTAssertTrue(coordinator.diagnosticLogs.contains { $0.contains("已触发媒体淡出暂停（") })
     }
+
+    // MARK: - 9. Starting State, Hotkey Decoupling, Debounce & Circuit Breaker
+
+    func testDefaultDebounceAndTimeoutValues() {
+        let deps = MockDependencies()
+        let coordinator = deps.makeCoordinator(
+            startCooldownInterval: AppCoordinator.defaultTestFallbackSentinel,
+            useDefaults: true
+        )
+        XCTAssertEqual(coordinator.startCooldownInterval, 0.30, accuracy: 0.001)
+        XCTAssertEqual(coordinator.failureCooldownInterval, 0.50, accuracy: 0.001)
+        XCTAssertEqual(coordinator.recordingStartTimeout, 4.8, accuracy: 0.001)
+    }
+
+    func testStartingStateAndReleaseDuringStartCancelsWithoutRecordingOrTranscribing() async throws {
+        let deps = MockDependencies()
+        deps.audio.gateNextStart = true
+        let coordinator = deps.makeCoordinator()
+        await coordinator.start()
+
+        deps.hotkey.emit(.holdStarted)
+        try await waitUntil("entered .starting") {
+            coordinator.hudState == .starting(locked: false) && deps.audio.startCalls == 1
+        }
+
+        // User releases key before slow audio start returns.
+        deps.hotkey.emit(.holdEnded)
+        try await waitUntil("cancelled back to .idle") {
+            coordinator.hudState == .idle && deps.audio.cancelCalls >= 1
+        }
+
+        // Even when the underlying slow start resolves later, it must never resurrect into .recording or transcribe.
+        deps.audio.resumeGatedStart()
+        try await Task.sleep(for: .milliseconds(50))
+
+        XCTAssertEqual(coordinator.hudState, .idle)
+        XCTAssertEqual(deps.audio.stopCalls, 0)
+        XCTAssertEqual(deps.gateway.transcribeCalls, 0)
+        XCTAssertTrue(coordinator.diagnosticLogs.contains { $0.contains("取消启动: 启动阶段松开热键") })
+    }
+
+    func testEscDuringStartingCancelsCleanly() async throws {
+        let deps = MockDependencies()
+        deps.audio.gateNextStart = true
+        let coordinator = deps.makeCoordinator()
+        await coordinator.start()
+
+        deps.hotkey.emit(.handsFreeToggled)
+        try await waitUntil("entered locked .starting") {
+            coordinator.hudState == .starting(locked: true) && deps.audio.startCalls == 1
+        }
+
+        deps.hotkey.emit(.cancelPressed)
+        try await waitUntil("Esc cancelled start") {
+            coordinator.hudState == .idle && deps.audio.cancelCalls >= 1
+        }
+
+        deps.audio.resumeGatedStart()
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(coordinator.hudState, .idle)
+        XCTAssertEqual(deps.audio.stopCalls, 0)
+    }
+
+    func testDuplicateHoldStartedDuringStartingIsSingleFlight() async throws {
+        let deps = MockDependencies()
+        deps.audio.gateNextStart = true
+        let coordinator = deps.makeCoordinator()
+        await coordinator.start()
+
+        deps.hotkey.emit(.holdStarted)
+        try await waitUntil("first start in flight") {
+            coordinator.hudState == .starting(locked: false) && deps.audio.startCalls == 1
+        }
+
+        deps.hotkey.emit(.holdStarted)
+        deps.hotkey.emit(.holdStarted)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(deps.audio.startCalls, 1)
+        XCTAssertTrue(coordinator.diagnosticLogs.contains { $0.contains("忽略热键 holdStarted：录音启动进行中") })
+
+        deps.audio.resumeGatedStart()
+        try await waitUntil("transitions to .recording") {
+            if case .recording = coordinator.hudState { return true }
+            return false
+        }
+        await coordinator.handleHotkeyEvent(.holdEnded)
+    }
+
+    func testStartCooldownAndFailureCooldownDebounceRapidRestarts() async throws {
+        let clock = OSAllocatedUnfairLock(initialState: TimeInterval(10.0))
+        let deps = MockDependencies()
+        deps.gateway.nextResult = .success(STTResult(text: "防抖通过", provider: "openai", latencyMs: 30))
+
+        let coordinator = deps.makeCoordinator(
+            startCooldownInterval: 0.30,
+            failureCooldownInterval: 0.50,
+            recordingStartTimeout: 4.8,
+            uptimeProvider: { clock.withLock { $0 } }
+        )
+        await coordinator.start()
+
+        // 1. First idle start proceeds immediately (0ms).
+        await coordinator.handleHotkeyEvent(.holdStarted)
+        XCTAssertEqual(deps.audio.startCalls, 1)
+        clock.withLock { $0 = 10.20 }
+        await coordinator.handleHotkeyEvent(.holdEnded)
+
+        // 2. Re-pressing within 300ms stop cooldown is blocked.
+        clock.withLock { $0 = 10.30 }
+        await coordinator.handleHotkeyEvent(.holdStarted)
+        XCTAssertEqual(deps.audio.startCalls, 1)
+        XCTAssertTrue(coordinator.diagnosticLogs.contains { $0.contains("启动防抖命中（距上次停录") })
+
+        // 3. After 300ms window passes, next attempt runs and fails with 560227702.
+        clock.withLock { $0 = 10.60 }
+        deps.audio.startError = VoiceInputError.audioEngineFailure("error 560227702")
+        await coordinator.handleHotkeyEvent(.holdStarted)
+        XCTAssertEqual(deps.audio.startCalls, 2)
+        if case .error = coordinator.hudState {
+            // ok
+        } else {
+            XCTFail("Expected .error after start failure, got \(coordinator.hudState)")
+        }
+
+        // 4. Re-pressing within 500ms failure cooldown is blocked.
+        clock.withLock { $0 = 10.90 }
+        deps.audio.startError = nil
+        await coordinator.handleHotkeyEvent(.holdStarted)
+        XCTAssertEqual(deps.audio.startCalls, 2)
+        XCTAssertTrue(coordinator.diagnosticLogs.contains { $0.contains("启动防抖命中（失败冷却中") })
+
+        // 5. After failure cooldown passes, recording succeeds again.
+        clock.withLock { $0 = 11.20 }
+        await coordinator.handleHotkeyEvent(.holdStarted)
+        XCTAssertEqual(deps.audio.startCalls, 3)
+        await coordinator.handleHotkeyEvent(.holdEnded)
+        XCTAssertEqual(coordinator.hudState, .success(result: .pasted, preview: "防抖通过"))
+    }
+
+    func testStartTimeoutCircuitBreakerRecoversAndAllowsNextRecording() async throws {
+        let deps = MockDependencies()
+        deps.audio.gateNextStart = true
+        deps.gateway.nextResult = .success(STTResult(text: "超时恢复成功", provider: "openai", latencyMs: 25))
+
+        let coordinator = deps.makeCoordinator(
+            startCooldownInterval: 0,
+            failureCooldownInterval: 0,
+            recordingStartTimeout: 0.12
+        )
+        await coordinator.start()
+
+        await coordinator.handleHotkeyEvent(.holdStarted)
+        if case .error(let message, let canRetry) = coordinator.hudState {
+            XCTAssertFalse(canRetry)
+            XCTAssertTrue(message.contains("超时"))
+        } else {
+            XCTFail("Expected .error on start timeout, got \(coordinator.hudState)")
+        }
+        XCTAssertTrue(coordinator.diagnosticLogs.contains { $0.contains("启动录音超时") })
+
+        // Late completion of timed-out start must not switch HUD into .recording.
+        deps.audio.resumeGatedStart()
+        try await Task.sleep(for: .milliseconds(40))
+        if case .error = coordinator.hudState {
+            // ok
+        } else {
+            XCTFail("Expected HUD to stay in .error after stale start settled, got \(coordinator.hudState)")
+        }
+        XCTAssertGreaterThanOrEqual(deps.audio.cancelCalls, 1)
+
+        // Next recording succeeds normally.
+        deps.audio.gateNextStart = false
+        await coordinator.handleHotkeyEvent(.holdStarted)
+        await coordinator.handleHotkeyEvent(.holdEnded)
+        XCTAssertEqual(coordinator.hudState, .success(result: .pasted, preview: "超时恢复成功"))
+    }
+
+    func testDiagnosticLogsIncludeSegmentedStartAndEmptyAudioStopSummaries() async throws {
+        let deps = MockDependencies()
+        deps.audio.lastCapturePathDescription = "AVAudioEngine/24kHz"
+        deps.audio.lastStartDiagnosticsSummary = "设备=AirPods Pro(Bluetooth), 分段[resolve=1ms, keeperFallback=2ms, engineInit=3ms, engineStart=15ms, mute=1ms]"
+        deps.audio.lastStopDiagnosticsSummary = "callbacks=0, frames=0, convErr=0, configChanges=0, running=true"
+        deps.audio.stopError = VoiceInputError.emptyAudioData
+
+        let coordinator = deps.makeCoordinator()
+        await coordinator.start()
+
+        await coordinator.handleHotkeyEvent(.holdStarted)
+        await coordinator.handleHotkeyEvent(.holdEnded)
+
+        XCTAssertTrue(coordinator.diagnosticLogs.contains {
+            $0.contains("开始录音") && $0.contains("分段[resolve=1ms")
+        })
+        XCTAssertTrue(coordinator.diagnosticLogs.contains {
+            $0.contains("停止录音失败") && $0.contains("callbacks=0, frames=0, convErr=0, configChanges=0, running=true")
+        })
+    }
+
+    private func waitUntil(
+        _ description: String,
+        timeout: TimeInterval = 2.0,
+        _ condition: () -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            if Date() > deadline {
+                XCTFail("Timed out waiting: \(description)")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
 }
 
 // MARK: - Swift 6 Protocol Mocks
@@ -518,8 +730,34 @@ private final class MockDependencies {
     let media = MockMediaPlaybackController()
     var terminateCalls = 0
 
-    func makeCoordinator(airband: AirbandController = .makeInactive()) -> AppCoordinator {
-        AppCoordinator(
+    func makeCoordinator(
+        airband: AirbandController = .makeInactive(),
+        startCooldownInterval: TimeInterval = 0,
+        failureCooldownInterval: TimeInterval = 0,
+        recordingStartTimeout: TimeInterval = 4.8,
+        uptimeProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        useDefaults: Bool = false
+    ) -> AppCoordinator {
+        if useDefaults {
+            return AppCoordinator(
+                audioService: audio,
+                hotkeyService: hotkey,
+                pasteController: paste,
+                gatewayClient: gateway,
+                realtimeClient: realtime,
+                llmClient: llm,
+                keychain: keychain,
+                settingsStore: settingsStore,
+                historyStore: historyStore,
+                airband: airband,
+                mediaController: media,
+                updateService: updater,
+                onTerminateForUpdate: { [weak self] in
+                    self?.terminateCalls += 1
+                }
+            )
+        }
+        return AppCoordinator(
             audioService: audio,
             hotkeyService: hotkey,
             pasteController: paste,
@@ -534,9 +772,17 @@ private final class MockDependencies {
             updateService: updater,
             onTerminateForUpdate: { [weak self] in
                 self?.terminateCalls += 1
-            }
+            },
+            startCooldownInterval: startCooldownInterval,
+            failureCooldownInterval: failureCooldownInterval,
+            recordingStartTimeout: recordingStartTimeout,
+            uptimeProvider: uptimeProvider
         )
     }
+}
+
+private extension AppCoordinator {
+    static let defaultTestFallbackSentinel: TimeInterval = -1
 }
 
 private final class MockAudioRecordingService: AudioRecordingServicing, @unchecked Sendable {
@@ -550,8 +796,18 @@ private final class MockAudioRecordingService: AudioRecordingServicing, @uncheck
 
     private struct State: Sendable {
         var didCancel = false
+        var startCalls = 0
+        var stopCalls = 0
+        var cancelCalls = 0
         var recommendedStopTailDelay: TimeInterval = 0
         var prefersMediaPauseBeforeStartResult = false
+        var lastCapturePathDescription = ""
+        var lastStartDiagnosticsSummary = ""
+        var lastStopDiagnosticsSummary = ""
+        var startError: Error?
+        var stopError: Error?
+        var gateNextStart = false
+        var gatedStartContinuations: [CheckedContinuation<Void, Never>] = []
         var stopCalledAt: Date?
         var onStartRecording: (@Sendable () -> Void)?
         var result = RecordingResult(
@@ -571,6 +827,40 @@ private final class MockAudioRecordingService: AudioRecordingServicing, @uncheck
         get { lock.withLock { $0.prefersMediaPauseBeforeStartResult } }
         set { lock.withLock { $0.prefersMediaPauseBeforeStartResult = newValue } }
     }
+
+    var lastCapturePathDescription: String {
+        get { lock.withLock { $0.lastCapturePathDescription } }
+        set { lock.withLock { $0.lastCapturePathDescription = newValue } }
+    }
+
+    var lastStartDiagnosticsSummary: String {
+        get { lock.withLock { $0.lastStartDiagnosticsSummary } }
+        set { lock.withLock { $0.lastStartDiagnosticsSummary = newValue } }
+    }
+
+    var lastStopDiagnosticsSummary: String {
+        get { lock.withLock { $0.lastStopDiagnosticsSummary } }
+        set { lock.withLock { $0.lastStopDiagnosticsSummary = newValue } }
+    }
+
+    var startError: Error? {
+        get { lock.withLock { $0.startError } }
+        set { lock.withLock { $0.startError = newValue } }
+    }
+
+    var stopError: Error? {
+        get { lock.withLock { $0.stopError } }
+        set { lock.withLock { $0.stopError = newValue } }
+    }
+
+    var gateNextStart: Bool {
+        get { lock.withLock { $0.gateNextStart } }
+        set { lock.withLock { $0.gateNextStart = newValue } }
+    }
+
+    var startCalls: Int { lock.withLock { $0.startCalls } }
+    var stopCalls: Int { lock.withLock { $0.stopCalls } }
+    var cancelCalls: Int { lock.withLock { $0.cancelCalls } }
 
     var stopCalledAt: Date? {
         lock.withLock { $0.stopCalledAt }
@@ -603,6 +893,18 @@ private final class MockAudioRecordingService: AudioRecordingServicing, @uncheck
         pcmContinuation.yield(chunk)
     }
 
+    func resumeGatedStart() {
+        let continuations = lock.withLock { state -> [CheckedContinuation<Void, Never>] in
+            let current = state.gatedStartContinuations
+            state.gatedStartContinuations.removeAll()
+            state.gateNextStart = false
+            return current
+        }
+        for continuation in continuations {
+            continuation.resume()
+        }
+    }
+
     func availableInputDevices() async -> [AudioDeviceInfo] {
         [AudioDeviceInfo(uid: "mock-mic", name: "Mock Mic", isDefault: true)]
     }
@@ -612,22 +914,39 @@ private final class MockAudioRecordingService: AudioRecordingServicing, @uncheck
     }
 
     func startRecording(deviceUID: String?) async throws {
-        let hook = lock.withLock {
-            $0.didCancel = false
-            return $0.onStartRecording
+        let (hook, shouldGate, error) = lock.withLock { state -> ((@Sendable () -> Void)?, Bool, Error?) in
+            state.didCancel = false
+            state.startCalls += 1
+            return (state.onStartRecording, state.gateNextStart, state.startError)
         }
         hook?()
+        if shouldGate {
+            await withCheckedContinuation { continuation in
+                lock.withLock { $0.gatedStartContinuations.append(continuation) }
+            }
+        }
+        if let error {
+            throw error
+        }
     }
 
     func stopRecording() async throws -> RecordingResult {
-        lock.withLock { state in
+        let (result, error) = lock.withLock { state -> (RecordingResult, Error?) in
+            state.stopCalls += 1
             state.stopCalledAt = Date()
-            return state.result
+            return (state.result, state.stopError)
         }
+        if let error {
+            throw error
+        }
+        return result
     }
 
     func cancelRecording() async {
-        lock.withLock { $0.didCancel = true }
+        lock.withLock {
+            $0.didCancel = true
+            $0.cancelCalls += 1
+        }
     }
 }
 
@@ -639,6 +958,10 @@ private final class MockHotkeyMonitorService: HotkeyMonitoringServicing, @unchec
         var cont: AsyncStream<HotkeyEvent>.Continuation!
         self.eventStream = AsyncStream { cont = $0 }
         self.continuation = cont
+    }
+
+    func emit(_ event: HotkeyEvent) {
+        continuation.yield(event)
     }
 
     func start() async throws {}

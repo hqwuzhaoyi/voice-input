@@ -18,29 +18,57 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
 
     private let lock = NSLock()
     private let sharedInputKeeper: (any LiveInputCaptureSharing)?
+    private let fallbackPreparationHandler: (@Sendable () async -> Void)?
+    private let engineDriverFactory: @Sendable () -> any AudioEngineDriving
     private let deviceIDResolver: @Sendable (String?) -> AudioDeviceID
     private let deviceTransportTypeResolver: @Sendable (AudioDeviceID) -> UInt32?
+    private let deviceNameResolver: @Sendable (AudioDeviceID) -> String?
     private let micAuthorizationProvider: @Sendable () async -> Bool
+    private let badDeviceRetryDelay: TimeInterval
+    private let firstFrameWatchdogDelay: TimeInterval
+    private let engineLifecycleQueue = DispatchQueue(label: "com.shawn.voiceinput.audio.engineLifecycle", qos: .userInteractive)
     private var levelContinuations: [UUID: AsyncStream<AudioLevelFrame>.Continuation] = [:]
     private var chunkContinuations: [UUID: AsyncStream<AudioPCMChunk>.Continuation] = [:]
     private var activeSession: (any ActiveCaptureSession)?
+    private var startGeneration: UInt64 = 0
     private var capturePathDescription: String = ""
+    private var startDiagnosticsSummary: String = ""
+    private var stopDiagnosticsSummary: String = ""
     private var activeStopTailDelay: TimeInterval = 0
 
     init(
         sharedInputKeeper: (any LiveInputCaptureSharing)? = nil,
+        fallbackPreparationHandler: (@Sendable () async -> Void)? = nil,
+        engineDriverFactory: @escaping @Sendable () -> any AudioEngineDriving = { LiveAVAudioEngineDriver() },
         deviceIDResolver: @escaping @Sendable (String?) -> AudioDeviceID = { AudioRecordingService.resolveTargetDeviceID(deviceUID: $0) },
         deviceTransportTypeResolver: @escaping @Sendable (AudioDeviceID) -> UInt32? = { AudioRecordingService.transportType(for: $0) },
-        micAuthorizationProvider: @escaping @Sendable () async -> Bool = { await AudioRecordingService.ensureMicrophonePermission() }
+        deviceNameResolver: @escaping @Sendable (AudioDeviceID) -> String? = { AudioRecordingService.deviceName(for: $0) },
+        micAuthorizationProvider: @escaping @Sendable () async -> Bool = { await AudioRecordingService.ensureMicrophonePermission() },
+        badDeviceRetryDelay: TimeInterval = 0.20,
+        firstFrameWatchdogDelay: TimeInterval = 0.80
     ) {
         self.sharedInputKeeper = sharedInputKeeper
+        self.fallbackPreparationHandler = fallbackPreparationHandler
+        self.engineDriverFactory = engineDriverFactory
         self.deviceIDResolver = deviceIDResolver
         self.deviceTransportTypeResolver = deviceTransportTypeResolver
+        self.deviceNameResolver = deviceNameResolver
         self.micAuthorizationProvider = micAuthorizationProvider
+        self.badDeviceRetryDelay = badDeviceRetryDelay
+        self.firstFrameWatchdogDelay = firstFrameWatchdogDelay
     }
 
     var lastCapturePathDescription: String {
-        lock.withLock { capturePathDescription }
+        let (session, cached) = lock.withLock { (activeSession, capturePathDescription) }
+        return session?.pathDescription ?? cached
+    }
+
+    var lastStartDiagnosticsSummary: String {
+        lock.withLock { startDiagnosticsSummary }
+    }
+
+    var lastStopDiagnosticsSummary: String {
+        lock.withLock { stopDiagnosticsSummary }
     }
 
     var recommendedStopTailDelay: TimeInterval {
@@ -127,6 +155,13 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
             throw VoiceInputError.microphonePermissionDenied
         }
 
+        let myGen = lock.withLock { () -> UInt64 in
+            startGeneration &+= 1
+            stopDiagnosticsSummary = ""
+            startDiagnosticsSummary = ""
+            return startGeneration
+        }
+
         // Tear down any lingering session before starting a new capture.
         let previousSession = takeActiveSession()
         previousSession?.stopAndReset(discardBuffers: true)
@@ -139,62 +174,224 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
             self?.broadcastPCMChunk(chunk)
         }
 
-        let targetDeviceID = deviceIDResolver(deviceUID)
-        let tailDelay = Self.stopTailDelay(forTransportType: deviceTransportTypeResolver(targetDeviceID))
+        let resolveBegin = ProcessInfo.processInfo.systemUptime
+        var targetDeviceID = deviceIDResolver(deviceUID)
+        var transportType = targetDeviceID != 0 ? deviceTransportTypeResolver(targetDeviceID) : nil
+        var tailDelay = Self.stopTailDelay(forTransportType: transportType)
+        var deviceLabel = targetDeviceID != 0 ? (deviceNameResolver(targetDeviceID) ?? "Device#\(targetDeviceID)") : "None"
+        var transportLabel = Self.transportDescription(for: transportType)
+        let resolveMs = Self.elapsedMilliseconds(since: resolveBegin)
 
-        if let keeper = sharedInputKeeper,
-           targetDeviceID != 0,
-           keeper.isHolding,
-           keeper.currentHeldDeviceID == targetDeviceID,
-           let asbd = keeper.currentInputStreamFormat(for: targetDeviceID) {
-            do {
-                let sharedSession = try SharedCoreAudioCaptureSession(
-                    keeper: keeper,
-                    deviceID: targetDeviceID,
-                    asbd: asbd,
-                    onLevelFrame: onLevelFrame,
-                    onPCMChunk: onPCMChunk
-                )
-                setActiveSession(sharedSession)
+        var fallbackReason: String?
+        let fallbackBegin = ProcessInfo.processInfo.systemUptime
+
+        if let keeper = sharedInputKeeper {
+            if targetDeviceID == 0 {
+                fallbackReason = "noTargetDevice"
+            } else if !keeper.isHolding {
+                fallbackReason = "keeperNotHolding"
+            } else if keeper.currentHeldDeviceID != targetDeviceID {
+                fallbackReason = "deviceMismatch(\(keeper.currentHeldDeviceID)!=\(targetDeviceID))"
+            } else if let asbd = keeper.currentInputStreamFormat(for: targetDeviceID) {
                 do {
-                    try sharedSession.start()
-                    activateSystemInputMuteHandling()
-                    setCapturePathDescription(sharedSession.pathDescription)
-                    setActiveStopTailDelay(tailDelay)
-                    return
+                    let sharedSession = try SharedCoreAudioCaptureSession(
+                        keeper: keeper,
+                        deviceID: targetDeviceID,
+                        asbd: asbd,
+                        onLevelFrame: onLevelFrame,
+                        onPCMChunk: onPCMChunk
+                    )
+                    guard isCurrentStartGeneration(myGen) else {
+                        throw CancellationError()
+                    }
+                    setActiveSession(sharedSession)
+                    do {
+                        try sharedSession.start()
+                        guard isCurrentStartGeneration(myGen) else {
+                            clearActiveSessionIfMatching(sharedSession)
+                            sharedSession.stopAndReset(discardBuffers: true)
+                            throw CancellationError()
+                        }
+                        let muteBegin = ProcessInfo.processInfo.systemUptime
+                        activateSystemInputMuteHandling()
+                        let muteMs = Self.elapsedMilliseconds(since: muteBegin)
+                        let keeperAttachMs = Self.elapsedMilliseconds(since: fallbackBegin)
+                        setCapturePathDescription(sharedSession.pathDescription)
+                        setActiveStopTailDelay(tailDelay)
+                        setStartDiagnosticsSummary(
+                            "设备=\(deviceLabel)(\(transportLabel)), 分段[resolve=\(resolveMs)ms, keeperAttach=\(keeperAttachMs)ms, mute=\(muteMs)ms]"
+                        )
+                        return
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        clearActiveSessionIfMatching(sharedSession)
+                        sharedSession.stopAndReset(discardBuffers: true)
+                        fallbackReason = "SharedCoreAudioCapture start failed: \(error.localizedDescription)"
+                        AirbandEventLog.shared.log(
+                            "SharedCoreAudioCapture start failed (\(error.localizedDescription)); falling back to AVAudioEngine"
+                        )
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
-                    clearActiveSessionIfMatching(sharedSession)
-                    sharedSession.stopAndReset(discardBuffers: true)
+                    fallbackReason = "SharedCoreAudioCapture init failed: \(error.localizedDescription)"
                     AirbandEventLog.shared.log(
-                        "SharedCoreAudioCapture start failed (\(error.localizedDescription)); falling back to AVAudioEngine"
+                        "SharedCoreAudioCapture init failed (\(error.localizedDescription)); falling back to AVAudioEngine"
                     )
                 }
-            } catch {
-                AirbandEventLog.shared.log(
-                    "SharedCoreAudioCapture init failed (\(error.localizedDescription)); falling back to AVAudioEngine"
-                )
+            } else {
+                fallbackReason = "noStreamFormat"
             }
         }
 
-        let engineSession = try AVAudioEngineCaptureSession(
-            deviceUID: deviceUID,
-            onLevelFrame: onLevelFrame,
-            onPCMChunk: onPCMChunk
-        )
+        if let handler = fallbackPreparationHandler {
+            await handler()
+        }
+        if let keeper = sharedInputKeeper, keeper.isHolding {
+            await runOnLifecycleQueue {
+                keeper.stopHolding()
+            }
+        }
+        let keeperFallbackMs = Self.elapsedMilliseconds(since: fallbackBegin)
 
-        setActiveSession(engineSession)
+        guard isCurrentStartGeneration(myGen) else {
+            throw CancellationError()
+        }
 
-        do {
-            try engineSession.start()
+        let driverFactory = engineDriverFactory
+        let watchdogDelay = firstFrameWatchdogDelay
+        var totalEngineInitMs = 0
+        var totalEngineStartMs = 0
+        var retryNote: String?
+
+        for attempt in 0..<2 {
+            guard isCurrentStartGeneration(myGen) else {
+                throw CancellationError()
+            }
+
+            let initBegin = ProcessInfo.processInfo.systemUptime
+            let engineSession: AVAudioEngineCaptureSession
+            do {
+                engineSession = try await runOnLifecycleQueue {
+                    try AVAudioEngineCaptureSession(
+                        deviceUID: deviceUID,
+                        driverFactory: driverFactory,
+                        firstFrameWatchdogDelay: watchdogDelay,
+                        onLevelFrame: onLevelFrame,
+                        onPCMChunk: onPCMChunk
+                    )
+                }
+                totalEngineInitMs += Self.elapsedMilliseconds(since: initBegin)
+            } catch {
+                totalEngineInitMs += Self.elapsedMilliseconds(since: initBegin)
+                if attempt == 0 && Self.isBadDeviceError(error) {
+                    retryNote = "560227702"
+                    AirbandEventLog.shared.log(
+                        "AVAudioEngine init hit kAudioHardwareBadDeviceError (560227702); retrying after \(Int((badDeviceRetryDelay * 1000).rounded()))ms"
+                    )
+                    if badDeviceRetryDelay > 0 {
+                        try await Task.sleep(nanoseconds: UInt64(badDeviceRetryDelay * 1_000_000_000))
+                    }
+                    targetDeviceID = deviceIDResolver(deviceUID)
+                    transportType = targetDeviceID != 0 ? deviceTransportTypeResolver(targetDeviceID) : nil
+                    tailDelay = Self.stopTailDelay(forTransportType: transportType)
+                    deviceLabel = targetDeviceID != 0 ? (deviceNameResolver(targetDeviceID) ?? "Device#\(targetDeviceID)") : "None"
+                    transportLabel = Self.transportDescription(for: transportType)
+                    continue
+                }
+                setStartDiagnosticsSummary(
+                    Self.formatStartDiagnosticsSummary(
+                        deviceLabel: deviceLabel,
+                        transportLabel: transportLabel,
+                        resolveMs: resolveMs,
+                        keeperFallbackMs: keeperFallbackMs,
+                        engineInitMs: totalEngineInitMs,
+                        engineStartMs: totalEngineStartMs,
+                        muteMs: 0,
+                        fallbackReason: fallbackReason,
+                        retryNote: retryNote
+                    )
+                )
+                throw Self.normalizeBadDeviceErrorIfNeeded(error)
+            }
+
+            guard isCurrentStartGeneration(myGen) else {
+                await runOnLifecycleQueue {
+                    engineSession.stopAndReset(discardBuffers: true)
+                }
+                throw CancellationError()
+            }
+
+            let startBegin = ProcessInfo.processInfo.systemUptime
+            do {
+                try await runOnLifecycleQueue {
+                    try engineSession.start()
+                }
+                totalEngineStartMs += Self.elapsedMilliseconds(since: startBegin)
+            } catch {
+                totalEngineStartMs += Self.elapsedMilliseconds(since: startBegin)
+                await runOnLifecycleQueue {
+                    engineSession.stopAndReset(discardBuffers: true)
+                }
+                if attempt == 0 && Self.isBadDeviceError(error) {
+                    retryNote = "560227702"
+                    AirbandEventLog.shared.log(
+                        "AVAudioEngine start hit kAudioHardwareBadDeviceError (560227702); rebuilding after \(Int((badDeviceRetryDelay * 1000).rounded()))ms"
+                    )
+                    if badDeviceRetryDelay > 0 {
+                        try await Task.sleep(nanoseconds: UInt64(badDeviceRetryDelay * 1_000_000_000))
+                    }
+                    targetDeviceID = deviceIDResolver(deviceUID)
+                    transportType = targetDeviceID != 0 ? deviceTransportTypeResolver(targetDeviceID) : nil
+                    tailDelay = Self.stopTailDelay(forTransportType: transportType)
+                    deviceLabel = targetDeviceID != 0 ? (deviceNameResolver(targetDeviceID) ?? "Device#\(targetDeviceID)") : "None"
+                    transportLabel = Self.transportDescription(for: transportType)
+                    continue
+                }
+                setStartDiagnosticsSummary(
+                    Self.formatStartDiagnosticsSummary(
+                        deviceLabel: deviceLabel,
+                        transportLabel: transportLabel,
+                        resolveMs: resolveMs,
+                        keeperFallbackMs: keeperFallbackMs,
+                        engineInitMs: totalEngineInitMs,
+                        engineStartMs: totalEngineStartMs,
+                        muteMs: 0,
+                        fallbackReason: fallbackReason,
+                        retryNote: retryNote
+                    )
+                )
+                throw Self.normalizeBadDeviceErrorIfNeeded(error)
+            }
+
+            guard isCurrentStartGeneration(myGen) else {
+                await runOnLifecycleQueue {
+                    engineSession.stopAndReset(discardBuffers: true)
+                }
+                throw CancellationError()
+            }
+
+            setActiveSession(engineSession)
+            let muteBegin = ProcessInfo.processInfo.systemUptime
             activateSystemInputMuteHandling()
+            let muteMs = Self.elapsedMilliseconds(since: muteBegin)
             setCapturePathDescription(engineSession.pathDescription)
             setActiveStopTailDelay(tailDelay)
-        } catch {
-            clearActiveSessionIfMatching(engineSession)
-            engineSession.stopAndReset(discardBuffers: true)
-            setActiveStopTailDelay(0)
-            deactivateSystemInputMuteHandling()
-            throw error
+            setStartDiagnosticsSummary(
+                Self.formatStartDiagnosticsSummary(
+                    deviceLabel: deviceLabel,
+                    transportLabel: transportLabel,
+                    resolveMs: resolveMs,
+                    keeperFallbackMs: keeperFallbackMs,
+                    engineInitMs: totalEngineInitMs,
+                    engineStartMs: totalEngineStartMs,
+                    muteMs: muteMs,
+                    fallbackReason: fallbackReason,
+                    retryNote: retryNote
+                )
+            )
+            return
         }
     }
 
@@ -204,10 +401,13 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
             deactivateSystemInputMuteHandling()
         }
         guard let session = takeActiveSession() else {
+            setStopDiagnosticsSummary(AudioCaptureDiagnostics(engineRunningAtStop: false).summaryString)
             throw VoiceInputError.emptyAudioData
         }
 
         let captured = session.stopAndFlush()
+        setCapturePathDescription(session.pathDescription)
+        setStopDiagnosticsSummary(captured.diagnostics.summaryString)
         if let remaining24k = captured.remaining24kChunk {
             broadcastPCMChunk(remaining24k)
         }
@@ -244,9 +444,14 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
     }
 
     func cancelRecording() async {
-        setActiveStopTailDelay(0)
+        let session = lock.withLock { () -> (any ActiveCaptureSession)? in
+            startGeneration &+= 1
+            let current = activeSession
+            activeSession = nil
+            activeStopTailDelay = 0
+            return current
+        }
         deactivateSystemInputMuteHandling()
-        let session = takeActiveSession()
         session?.stopAndReset(discardBuffers: true)
     }
 
@@ -295,9 +500,122 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
         }
     }
 
+    private func setStartDiagnosticsSummary(_ summary: String) {
+        lock.withLock {
+            startDiagnosticsSummary = summary
+        }
+    }
+
+    private func setStopDiagnosticsSummary(_ summary: String) {
+        lock.withLock {
+            stopDiagnosticsSummary = summary
+        }
+    }
+
+    private func isCurrentStartGeneration(_ generation: UInt64) -> Bool {
+        lock.withLock { startGeneration == generation }
+    }
+
     private func setActiveStopTailDelay(_ delay: TimeInterval) {
         lock.withLock {
             activeStopTailDelay = delay
+        }
+    }
+
+    private func runOnLifecycleQueue<T: Sendable>(
+        _ work: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            engineLifecycleQueue.async {
+                do {
+                    continuation.resume(returning: try work())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func runOnLifecycleQueue(
+        _ work: @escaping @Sendable () -> Void
+    ) async {
+        await withCheckedContinuation { continuation in
+            engineLifecycleQueue.async {
+                work()
+                continuation.resume()
+            }
+        }
+    }
+
+    private static func elapsedMilliseconds(since startUptime: TimeInterval) -> Int {
+        Int(((ProcessInfo.processInfo.systemUptime - startUptime) * 1000).rounded())
+    }
+
+    private static func formatStartDiagnosticsSummary(
+        deviceLabel: String,
+        transportLabel: String,
+        resolveMs: Int,
+        keeperFallbackMs: Int,
+        engineInitMs: Int,
+        engineStartMs: Int,
+        muteMs: Int,
+        fallbackReason: String?,
+        retryNote: String?
+    ) -> String {
+        var parts = [
+            "设备=\(deviceLabel)(\(transportLabel))",
+            "分段[resolve=\(resolveMs)ms, keeperFallback=\(keeperFallbackMs)ms, engineInit=\(engineInitMs)ms, engineStart=\(engineStartMs)ms, mute=\(muteMs)ms]"
+        ]
+        if let fallbackReason, !fallbackReason.isEmpty {
+            parts.append("回退=\(fallbackReason)")
+        }
+        if let retryNote, !retryNote.isEmpty {
+            parts.append("重试=\(retryNote)")
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    static func isBadDeviceError(_ error: Error) -> Bool {
+        if let voiceError = error as? VoiceInputError,
+           case .audioEngineFailure(let detail) = voiceError,
+           detail.contains("560227702") || detail.contains("!dev") {
+            return true
+        }
+        let nsError = error as NSError
+        return nsError.code == Int(kAudioHardwareBadDeviceError)
+    }
+
+    static func normalizeBadDeviceErrorIfNeeded(_ error: Error) -> Error {
+        if isBadDeviceError(error) {
+            return VoiceInputError.audioEngineFailure(
+                "音频设备暂时不可用（设备句柄失效 560227702），可能正在切换蓝牙音频链路，请稍候重试或切换麦克风。"
+            )
+        }
+        if let voiceError = error as? VoiceInputError {
+            return voiceError
+        }
+        return VoiceInputError.audioEngineFailure(error.localizedDescription)
+    }
+
+    static func transportDescription(for transportType: UInt32?) -> String {
+        guard let transportType else { return "Unknown" }
+        switch transportType {
+        case kAudioDeviceTransportTypeBluetooth:
+            return "Bluetooth"
+        case kAudioDeviceTransportTypeBluetoothLE:
+            return "BluetoothLE"
+        case kAudioDeviceTransportTypeBuiltIn:
+            return "Built-in"
+        case kAudioDeviceTransportTypeUSB:
+            return "USB"
+        case kAudioDeviceTransportTypeVirtual:
+            return "Virtual"
+        case kAudioDeviceTransportTypeAggregate:
+            return "Aggregate"
+        case kAudioDeviceTransportTypeAirPlay:
+            return "AirPlay"
+        default:
+            return String(format: "0x%08x", transportType)
         }
     }
 
@@ -324,11 +642,36 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
         return status == noErr ? transportType : nil
     }
 
+    static func deviceName(for deviceID: AudioDeviceID) -> String? {
+        guard deviceID != 0 else { return nil }
+        return stringProperty(deviceID: deviceID, selector: kAudioObjectPropertyName)
+    }
+
+    static func isDeviceAlive(_ deviceID: AudioDeviceID) -> Bool {
+        guard deviceID != 0 else { return false }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var alive: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &alive)
+        return status == noErr && alive != 0
+    }
+
     private static func resolveTargetDeviceID(deviceUID: String?) -> AudioDeviceID {
         if let deviceUID, !deviceUID.isEmpty {
             return audioDeviceID(forUID: deviceUID) ?? 0
         }
-        return defaultInputDeviceID()
+        let defaultID = defaultInputDeviceID()
+        guard defaultID != 0,
+              isDeviceAlive(defaultID),
+              inputChannelCount(for: defaultID) > 0
+        else {
+            return 0
+        }
+        return defaultID
     }
 
     private static func ensureMicrophonePermission() async -> Bool {
@@ -407,7 +750,8 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
 
     private static func audioDeviceID(forUID targetUID: String) -> AudioDeviceID? {
         for deviceID in allAudioDeviceIDs() {
-            if inputChannelCount(for: deviceID) > 0,
+            if isDeviceAlive(deviceID),
+               inputChannelCount(for: deviceID) > 0,
                stringProperty(deviceID: deviceID, selector: kAudioDevicePropertyDeviceUID) == targetUID {
                 return deviceID
             }
@@ -508,6 +852,115 @@ final class AudioRecordingService: AudioRecordingServicing, @unchecked Sendable 
 
 // MARK: - Capture Sessions & Shared Audio Processing
 
+final class EngineObserverToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var invalidateAction: (@Sendable () -> Void)?
+
+    init(invalidateAction: @escaping @Sendable () -> Void) {
+        self.invalidateAction = invalidateAction
+    }
+
+    func invalidate() {
+        let action: (@Sendable () -> Void)? = lock.withLock {
+            let current = invalidateAction
+            invalidateAction = nil
+            return current
+        }
+        action?()
+    }
+
+    deinit {
+        invalidate()
+    }
+}
+
+protocol AudioEngineDriving: AnyObject, Sendable {
+    var isRunning: Bool { get }
+    var currentInputFormat: AVAudioFormat { get }
+    func setInputDevice(uid: String) throws
+    func installInputTap(bufferSize: AVAudioFrameCount, handler: @escaping @Sendable (AVAudioPCMBuffer) -> Void)
+    func removeInputTap()
+    func prepareAndStart() throws
+    func stopAndReset()
+    func observeConfigurationChange(_ handler: @escaping @Sendable () -> Void) -> EngineObserverToken
+}
+
+final class LiveAVAudioEngineDriver: AudioEngineDriving, @unchecked Sendable {
+    private final class NotificationTokenBox: @unchecked Sendable {
+        let token: NSObjectProtocol
+
+        init(_ token: NSObjectProtocol) {
+            self.token = token
+        }
+    }
+
+    private let engine = AVAudioEngine()
+
+    var isRunning: Bool {
+        engine.isRunning
+    }
+
+    var currentInputFormat: AVAudioFormat {
+        engine.inputNode.outputFormat(forBus: 0)
+    }
+
+    func setInputDevice(uid: String) throws {
+        guard let deviceID = AudioRecordingService.deviceIDLookup(uid: uid) else {
+            throw VoiceInputError.audioEngineFailure("未找到指定的麦克风设备。")
+        }
+        guard let audioUnit = engine.inputNode.audioUnit else {
+            throw VoiceInputError.audioEngineFailure("无法访问音频输入设备。")
+        }
+        var mutableDeviceID = deviceID
+        let status = AudioUnitSetProperty(
+            audioUnit,
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &mutableDeviceID,
+            UInt32(MemoryLayout<AudioDeviceID>.size)
+        )
+        guard status == noErr else {
+            throw VoiceInputError.audioEngineFailure("切换麦克风设备失败（错误码 \(status)）。")
+        }
+    }
+
+    func installInputTap(bufferSize: AVAudioFrameCount, handler: @escaping @Sendable (AVAudioPCMBuffer) -> Void) {
+        // Passing `format: nil` follows the live hardware stream format and avoids locking into a stale pre-start rate.
+        engine.inputNode.installTap(onBus: 0, bufferSize: bufferSize, format: nil) { buffer, _ in
+            handler(buffer)
+        }
+    }
+
+    func removeInputTap() {
+        engine.inputNode.removeTap(onBus: 0)
+    }
+
+    func prepareAndStart() throws {
+        engine.prepare()
+        try engine.start()
+    }
+
+    func stopAndReset() {
+        engine.stop()
+        engine.reset()
+    }
+
+    func observeConfigurationChange(_ handler: @escaping @Sendable () -> Void) -> EngineObserverToken {
+        let token = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { _ in
+            handler()
+        }
+        let box = NotificationTokenBox(token)
+        return EngineObserverToken {
+            NotificationCenter.default.removeObserver(box.token)
+        }
+    }
+}
+
 private protocol ActiveCaptureSession: AnyObject, Sendable {
     var pathDescription: String { get }
     func start() throws
@@ -556,11 +1009,45 @@ enum CoreAudioBufferCopy {
     }
 }
 
-private final class AudioCaptureProcessor: @unchecked Sendable {
+struct AudioFormatSignature: Equatable, Sendable {
+    var sampleRate: Double
+    var channelCount: AVAudioChannelCount
+    var commonFormat: AVAudioCommonFormat
+    var isInterleaved: Bool
+
+    init(format: AVAudioFormat) {
+        self.sampleRate = format.sampleRate
+        self.channelCount = format.channelCount
+        self.commonFormat = format.commonFormat
+        self.isInterleaved = format.isInterleaved
+    }
+}
+
+struct AudioCaptureDiagnostics: Equatable, Sendable {
+    var callbackCount: Int = 0
+    var inputFrameCount: Int = 0
+    var convertErrorCount: Int = 0
+    var converterRebuildCount: Int = 0
+    var configChangeCount: Int = 0
+    var watchdogRecoveryCount: Int = 0
+    var engineRunningAtStop: Bool = true
+    var lastErrorDescription: String?
+
+    var summaryString: String {
+        var base = "callbacks=\(callbackCount), frames=\(inputFrameCount), convErr=\(convertErrorCount), configChanges=\(configChangeCount), running=\(engineRunningAtStop)"
+        if watchdogRecoveryCount > 0 {
+            base += ", watchdog=\(watchdogRecoveryCount)"
+        }
+        return base
+    }
+}
+
+final class AudioCaptureProcessor: @unchecked Sendable {
     struct StopResult {
         var pcm16kData: Data
         var remaining24kChunk: AudioPCMChunk?
         var elapsedDuration: TimeInterval
+        var diagnostics: AudioCaptureDiagnostics
     }
 
     private final class SingleUseBufferBox: @unchecked Sendable {
@@ -571,14 +1058,16 @@ private final class AudioCaptureProcessor: @unchecked Sendable {
         }
     }
 
-    let inputFormat: AVAudioFormat
-
     private let stateLock = NSLock()
     private let format24k: AVAudioFormat
     private let format16k: AVAudioFormat
-    private let converter24k: AVAudioConverter
-    private let converter16k: AVAudioConverter
-    private let spectrumAnalyzer: SpectrumAnalyzer
+    private let converterErrorInjector: (@Sendable () -> Bool)?
+
+    private var inputFormat: AVAudioFormat
+    private var inputSignature: AudioFormatSignature
+    private var converter24k: AVAudioConverter
+    private var converter16k: AVAudioConverter
+    private var spectrumAnalyzer: SpectrumAnalyzer
 
     private let onLevelFrame: @Sendable (AudioLevelFrame) -> Void
     private let onPCMChunk: @Sendable (AudioPCMChunk) -> Void
@@ -588,11 +1077,13 @@ private final class AudioCaptureProcessor: @unchecked Sendable {
     private var lastLevelEmittedUptime: TimeInterval = 0
     private var pending24kData = Data()
     private var pcm16kData = Data()
+    private var diagnostics = AudioCaptureDiagnostics()
 
     init(
         inputFormat: AVAudioFormat,
         onLevelFrame: @escaping @Sendable (AudioLevelFrame) -> Void,
-        onPCMChunk: @escaping @Sendable (AudioPCMChunk) -> Void
+        onPCMChunk: @escaping @Sendable (AudioPCMChunk) -> Void,
+        converterErrorInjector: (@Sendable () -> Bool)? = nil
     ) throws {
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
             throw VoiceInputError.audioEngineFailure("当前输入设备音频格式无效。")
@@ -614,16 +1105,14 @@ private final class AudioCaptureProcessor: @unchecked Sendable {
             throw VoiceInputError.audioEngineFailure("无法创建目标 PCM 音频格式。")
         }
 
-        guard let converter24k = AVAudioConverter(from: inputFormat, to: format24k),
-              let converter16k = AVAudioConverter(from: inputFormat, to: format16k)
-        else {
-            throw VoiceInputError.audioEngineFailure("无法初始化音频重采样转换器。")
-        }
-
-        converter24k.sampleRateConverterQuality = AVAudioQuality.high.rawValue
-        converter16k.sampleRateConverterQuality = AVAudioQuality.high.rawValue
+        let (converter24k, converter16k) = try Self.makeConverters(
+            from: inputFormat,
+            format24k: format24k,
+            format16k: format16k
+        )
 
         self.inputFormat = inputFormat
+        self.inputSignature = AudioFormatSignature(format: inputFormat)
         self.format24k = format24k
         self.format16k = format16k
         self.converter24k = converter24k
@@ -631,6 +1120,23 @@ private final class AudioCaptureProcessor: @unchecked Sendable {
         self.spectrumAnalyzer = SpectrumAnalyzer(sampleRate: inputFormat.sampleRate)
         self.onLevelFrame = onLevelFrame
         self.onPCMChunk = onPCMChunk
+        self.converterErrorInjector = converterErrorInjector
+    }
+
+    var currentInputFormat: AVAudioFormat {
+        stateLock.withLock { inputFormat }
+    }
+
+    var callbackCount: Int {
+        stateLock.withLock { diagnostics.callbackCount }
+    }
+
+    var inputFrameCount: Int {
+        stateLock.withLock { diagnostics.inputFrameCount }
+    }
+
+    var currentDiagnostics: AudioCaptureDiagnostics {
+        stateLock.withLock { diagnostics }
     }
 
     static func formatRateTag(_ sampleRate: Double) -> String {
@@ -657,9 +1163,29 @@ private final class AudioCaptureProcessor: @unchecked Sendable {
         }
     }
 
-    func stopAndFlush() -> StopResult {
+    @discardableResult
+    func rebuildConvertersIfNeeded(for format: AVAudioFormat) -> Bool {
+        stateLock.withLock {
+            rebuildConvertersLocked(for: format)
+        }
+    }
+
+    func recordConfigChange() {
+        stateLock.withLock {
+            diagnostics.configChangeCount += 1
+        }
+    }
+
+    func recordWatchdogRecovery() {
+        stateLock.withLock {
+            diagnostics.watchdogRecoveryCount += 1
+        }
+    }
+
+    func stopAndFlush(engineRunningAtStop: Bool = true) -> StopResult {
         stateLock.lock()
         isStopped = true
+        diagnostics.engineRunningAtStop = engineRunningAtStop
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = startedUptime > 0 ? max(0, now - startedUptime) : 0
 
@@ -679,12 +1205,14 @@ private final class AudioCaptureProcessor: @unchecked Sendable {
         pending24kData.removeAll(keepingCapacity: false)
         let result16k = pcm16kData
         pcm16kData.removeAll(keepingCapacity: false)
+        let capturedDiagnostics = diagnostics
         stateLock.unlock()
 
         return StopResult(
             pcm16kData: result16k,
             remaining24kChunk: remaining24k,
-            elapsedDuration: elapsed
+            elapsedDuration: elapsed,
+            diagnostics: capturedDiagnostics
         )
     }
 
@@ -699,8 +1227,6 @@ private final class AudioCaptureProcessor: @unchecked Sendable {
     }
 
     func processIncomingBuffer(_ buffer: AVAudioPCMBuffer) {
-        guard buffer.frameLength > 0 else { return }
-
         var chunks24kToEmit: [AudioPCMChunk] = []
         var levelFrameToEmit: AudioLevelFrame?
 
@@ -708,6 +1234,17 @@ private final class AudioCaptureProcessor: @unchecked Sendable {
         guard !isStopped else {
             stateLock.unlock()
             return
+        }
+
+        diagnostics.callbackCount += 1
+        diagnostics.inputFrameCount += Int(buffer.frameLength)
+        guard buffer.frameLength > 0 else {
+            stateLock.unlock()
+            return
+        }
+
+        if AudioFormatSignature(format: buffer.format) != inputSignature {
+            _ = rebuildConvertersLocked(for: buffer.format)
         }
 
         if let data24k = convertBuffer(buffer, using: converter24k, outputFormat: format24k) {
@@ -742,36 +1279,93 @@ private final class AudioCaptureProcessor: @unchecked Sendable {
         }
     }
 
+    private func rebuildConvertersLocked(for format: AVAudioFormat) -> Bool {
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            return false
+        }
+        let incoming = AudioFormatSignature(format: format)
+        guard incoming != inputSignature else {
+            return false
+        }
+        guard let (new24k, new16k) = try? Self.makeConverters(
+            from: format,
+            format24k: format24k,
+            format16k: format16k
+        ) else {
+            diagnostics.convertErrorCount += 1
+            diagnostics.lastErrorDescription = "重建重采样转换器失败(\(format.sampleRate)Hz/\(format.channelCount)ch)"
+            return false
+        }
+        inputFormat = format
+        inputSignature = incoming
+        converter24k = new24k
+        converter16k = new16k
+        spectrumAnalyzer = SpectrumAnalyzer(sampleRate: format.sampleRate)
+        diagnostics.converterRebuildCount += 1
+        return true
+    }
+
+    private static func makeConverters(
+        from inputFormat: AVAudioFormat,
+        format24k: AVAudioFormat,
+        format16k: AVAudioFormat
+    ) throws -> (AVAudioConverter, AVAudioConverter) {
+        guard let converter24k = AVAudioConverter(from: inputFormat, to: format24k),
+              let converter16k = AVAudioConverter(from: inputFormat, to: format16k)
+        else {
+            throw VoiceInputError.audioEngineFailure("无法初始化音频重采样转换器。")
+        }
+        converter24k.sampleRateConverterQuality = AVAudioQuality.high.rawValue
+        converter16k.sampleRateConverterQuality = AVAudioQuality.high.rawValue
+        return (converter24k, converter16k)
+    }
+
     private func convertBuffer(
         _ inputBuffer: AVAudioPCMBuffer,
         using converter: AVAudioConverter,
         outputFormat: AVAudioFormat
     ) -> Data? {
-        let ratio = outputFormat.sampleRate / inputBuffer.format.sampleRate
-        let capacity = max(64, AVAudioFrameCount(ceil(Double(inputBuffer.frameLength) * ratio)) + 32)
-        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else {
-            return nil
-        }
-
-        let box = SingleUseBufferBox(inputBuffer)
-        var conversionError: NSError?
-        let status = converter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
-            if let nextBuffer = box.buffer {
-                box.buffer = nil
-                outStatus.pointee = .haveData
-                return nextBuffer
+        for attempt in 0..<2 {
+            let ratio = outputFormat.sampleRate / inputBuffer.format.sampleRate
+            let capacity = max(64, AVAudioFrameCount(ceil(Double(inputBuffer.frameLength) * ratio)) + 32)
+            guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else {
+                return nil
             }
-            outStatus.pointee = .noDataNow
-            return nil
-        }
 
-        guard conversionError == nil,
-              status != .error
-        else {
-            return nil
-        }
+            var conversionError: NSError?
+            let status: AVAudioConverterOutputStatus
+            if converterErrorInjector?() == true {
+                conversionError = NSError(
+                    domain: "com.shawn.voiceinput.audio.converter",
+                    code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: "注入的重采样转换错误"]
+                )
+                status = .error
+            } else {
+                let box = SingleUseBufferBox(inputBuffer)
+                status = converter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
+                    if let nextBuffer = box.buffer {
+                        box.buffer = nil
+                        outStatus.pointee = .haveData
+                        return nextBuffer
+                    }
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+            }
 
-        return extractPCM16Bytes(from: outputBuffer)
+            if conversionError == nil && status != .error {
+                return extractPCM16Bytes(from: outputBuffer)
+            }
+
+            diagnostics.convertErrorCount += 1
+            diagnostics.lastErrorDescription = conversionError?.localizedDescription ?? "AVAudioConverter status=\(status.rawValue)"
+            converter.reset()
+            if attempt == 1 {
+                return nil
+            }
+        }
+        return nil
     }
 
     private func flushConverter(
@@ -832,6 +1426,7 @@ private final class SharedCoreAudioCaptureSession: ActiveCaptureSession, @unchec
     private let keeper: any LiveInputCaptureSharing
     private let deviceID: AudioDeviceID
     private let asbd: AudioStreamBasicDescription
+    private let inputFormat: AVAudioFormat
     private let processor: AudioCaptureProcessor
     private let processingQueue = DispatchQueue(label: "com.shawn.voiceinput.audio.sharedCapture", qos: .userInteractive)
     private let tapLock = OSAllocatedUnfairLock<UUID?>(initialState: nil)
@@ -851,6 +1446,7 @@ private final class SharedCoreAudioCaptureSession: ActiveCaptureSession, @unchec
         self.keeper = keeper
         self.deviceID = deviceID
         self.asbd = asbd
+        self.inputFormat = inputFormat
         self.processor = try AudioCaptureProcessor(
             inputFormat: inputFormat,
             onLevelFrame: onLevelFrame,
@@ -863,13 +1459,14 @@ private final class SharedCoreAudioCaptureSession: ActiveCaptureSession, @unchec
         processor.prepareForStart()
 
         let streamASBD = asbd
+        let captureFormat = inputFormat
         let queue = processingQueue
         let proc = processor
 
         guard let tapID = keeper.attachCaptureTap(deviceID: deviceID, handler: { inputData in
             guard let pcmBuffer = CoreAudioBufferCopy.makePCMBuffer(
                 from: inputData,
-                format: proc.inputFormat,
+                format: captureFormat,
                 asbd: streamASBD
             ) else {
                 return
@@ -911,106 +1508,275 @@ private final class SharedCoreAudioCaptureSession: ActiveCaptureSession, @unchec
 }
 
 private final class AVAudioEngineCaptureSession: ActiveCaptureSession, @unchecked Sendable {
-    let pathDescription: String
+    private static let maxConfigRecoveries = 3
 
+    var pathDescription: String {
+        stateLock.withLock { pathDescriptionStorage }
+    }
+
+    private let deviceUID: String?
+    private let driverFactory: @Sendable () -> any AudioEngineDriving
+    private let firstFrameWatchdogDelay: TimeInterval
+    private let recoveryQueue = DispatchQueue(label: "com.shawn.voiceinput.audio.engineRecovery", qos: .userInteractive)
     private let stateLock = NSLock()
-    private let engine: AVAudioEngine
     private let processor: AudioCaptureProcessor
+
+    private var driver: any AudioEngineDriving
+    private var pathDescriptionStorage: String
     private var tapInstalled = false
     private var isEngineStopped = false
+    private var isInstallingOrStarting = false
+    private var isRecovering = false
+    private var configRecoveryCount = 0
+    private var didRunWatchdogRecovery = false
+    private var configObserver: EngineObserverToken?
+    private var watchdogWorkItem: DispatchWorkItem?
 
     init(
         deviceUID: String?,
+        driverFactory: @escaping @Sendable () -> any AudioEngineDriving,
+        firstFrameWatchdogDelay: TimeInterval,
         onLevelFrame: @escaping @Sendable (AudioLevelFrame) -> Void,
         onPCMChunk: @escaping @Sendable (AudioPCMChunk) -> Void
     ) throws {
-        let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
-
+        let initialDriver = driverFactory()
         if let deviceUID, !deviceUID.isEmpty {
-            guard let deviceID = AudioRecordingService.deviceIDLookup(uid: deviceUID) else {
-                throw VoiceInputError.audioEngineFailure("未找到指定的麦克风设备。")
-            }
-            guard let audioUnit = inputNode.audioUnit else {
-                throw VoiceInputError.audioEngineFailure("无法访问音频输入设备。")
-            }
-            var mutableDeviceID = deviceID
-            let status = AudioUnitSetProperty(
-                audioUnit,
-                kAudioOutputUnitProperty_CurrentDevice,
-                kAudioUnitScope_Global,
-                0,
-                &mutableDeviceID,
-                UInt32(MemoryLayout<AudioDeviceID>.size)
-            )
-            guard status == noErr else {
-                throw VoiceInputError.audioEngineFailure("切换麦克风设备失败（错误码 \(status)）。")
-            }
+            try initialDriver.setInputDevice(uid: deviceUID)
         }
 
-        let inputFormat = inputNode.outputFormat(forBus: 0)
-        self.engine = engine
+        let detectedFormat = initialDriver.currentInputFormat
+        let initialFormat: AVAudioFormat
+        if detectedFormat.sampleRate > 0 && detectedFormat.channelCount > 0 {
+            initialFormat = detectedFormat
+        } else if let fallbackFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1) {
+            initialFormat = fallbackFormat
+        } else {
+            throw VoiceInputError.audioEngineFailure("当前输入设备音频格式无效。")
+        }
+
+        self.deviceUID = deviceUID
+        self.driverFactory = driverFactory
+        self.firstFrameWatchdogDelay = firstFrameWatchdogDelay
+        self.driver = initialDriver
         self.processor = try AudioCaptureProcessor(
-            inputFormat: inputFormat,
+            inputFormat: initialFormat,
             onLevelFrame: onLevelFrame,
             onPCMChunk: onPCMChunk
         )
-        self.pathDescription = "AVAudioEngine/\(AudioCaptureProcessor.formatRateTag(inputFormat.sampleRate))"
+        self.pathDescriptionStorage = "AVAudioEngine/\(AudioCaptureProcessor.formatRateTag(initialFormat.sampleRate))"
     }
 
     func start() throws {
-        let inputFormat = processor.inputFormat
-        let tapFrameCount = AVAudioFrameCount(max(512, Int(inputFormat.sampleRate * 0.032)))
-        let inputNode = engine.inputNode
+        let currentDriver = stateLock.withLock { () -> any AudioEngineDriving in
+            isEngineStopped = false
+            return driver
+        }
 
         processor.prepareForStart()
-        stateLock.withLock {
-            isEngineStopped = false
-            tapInstalled = true
-        }
 
-        let proc = processor
-        inputNode.installTap(onBus: 0, bufferSize: tapFrameCount, format: inputFormat) { buffer, _ in
-            proc.processIncomingBuffer(buffer)
-        }
-
-        engine.prepare()
         do {
-            try engine.start()
+            try installTapAndStart(on: currentDriver)
             // Stamp start time after engine.start() returns so HAL startup waits do not skew captured duration.
             processor.markStarted()
+            scheduleFirstFrameWatchdogIfNeeded()
         } catch {
             stopAndReset(discardBuffers: true)
-            throw VoiceInputError.audioEngineFailure(error.localizedDescription)
+            throw error
         }
     }
 
     func stopAndFlush() -> AudioCaptureProcessor.StopResult {
-        removeTapAndResetEngine()
-        return processor.stopAndFlush()
+        let wasRunning = removeTapAndResetEngine()
+        return processor.stopAndFlush(engineRunningAtStop: wasRunning)
     }
 
     func stopAndReset(discardBuffers: Bool) {
-        removeTapAndResetEngine()
+        _ = removeTapAndResetEngine()
         processor.markStopped(discardBuffers: discardBuffers)
     }
 
-    private func removeTapAndResetEngine() {
-        let shouldTeardown: Bool
-        let hadTap: Bool
-        stateLock.lock()
-        shouldTeardown = !isEngineStopped
-        isEngineStopped = true
-        hadTap = tapInstalled
-        tapInstalled = false
-        stateLock.unlock()
+    private func installTapAndStart(on targetDriver: any AudioEngineDriving) throws {
+        let preFormat = targetDriver.currentInputFormat
+        let approxRate = preFormat.sampleRate > 0 ? preFormat.sampleRate : processor.currentInputFormat.sampleRate
+        let tapFrameCount = AVAudioFrameCount(max(512, Int(max(16_000, approxRate) * 0.032)))
 
-        guard shouldTeardown else { return }
-        if hadTap {
-            engine.inputNode.removeTap(onBus: 0)
+        let token = targetDriver.observeConfigurationChange { [weak self] in
+            self?.handleConfigurationChange()
         }
-        engine.stop()
-        engine.reset()
+
+        stateLock.withLock {
+            isInstallingOrStarting = true
+            configObserver?.invalidate()
+            configObserver = token
+            tapInstalled = true
+        }
+        defer {
+            stateLock.withLock {
+                isInstallingOrStarting = false
+            }
+        }
+
+        let proc = processor
+        targetDriver.installInputTap(bufferSize: tapFrameCount) { buffer in
+            proc.processIncomingBuffer(buffer)
+        }
+
+        try targetDriver.prepareAndStart()
+
+        let activeFormat = targetDriver.currentInputFormat
+        guard activeFormat.sampleRate > 0 && activeFormat.channelCount > 0 else {
+            throw VoiceInputError.audioEngineFailure("当前输入设备音频格式无效。")
+        }
+
+        _ = processor.rebuildConvertersIfNeeded(for: activeFormat)
+        stateLock.withLock {
+            pathDescriptionStorage = "AVAudioEngine/\(AudioCaptureProcessor.formatRateTag(activeFormat.sampleRate))"
+        }
+    }
+
+    private func scheduleFirstFrameWatchdogIfNeeded() {
+        guard firstFrameWatchdogDelay > 0 else { return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.performWatchdogRecovery()
+        }
+        let scheduled = stateLock.withLock { () -> Bool in
+            guard !isEngineStopped else { return false }
+            watchdogWorkItem?.cancel()
+            watchdogWorkItem = work
+            return true
+        }
+        if scheduled {
+            recoveryQueue.asyncAfter(deadline: .now() + firstFrameWatchdogDelay, execute: work)
+        }
+    }
+
+    private func handleConfigurationChange() {
+        recoveryQueue.async { [weak self] in
+            self?.performConfigurationChangeRecovery()
+        }
+    }
+
+    private func performConfigurationChangeRecovery() {
+        let context: (driver: any AudioEngineDriving, hadTap: Bool)? = stateLock.withLock {
+            guard !isEngineStopped,
+                  !isInstallingOrStarting,
+                  !isRecovering,
+                  configRecoveryCount < Self.maxConfigRecoveries
+            else {
+                return nil
+            }
+            isRecovering = true
+            configRecoveryCount += 1
+            let currentTap = tapInstalled
+            tapInstalled = false
+            configObserver?.invalidate()
+            configObserver = nil
+            return (driver, currentTap)
+        }
+        guard let context else { return }
+        defer {
+            stateLock.withLock { isRecovering = false }
+        }
+
+        processor.recordConfigChange()
+        AirbandEventLog.shared.log("AVAudioEngine configuration changed; rebuilding input tap and converters")
+
+        if context.hadTap {
+            context.driver.removeInputTap()
+        }
+        context.driver.stopAndReset()
+
+        let stoppedNow = stateLock.withLock { isEngineStopped }
+        guard !stoppedNow else { return }
+
+        do {
+            if let deviceUID, !deviceUID.isEmpty {
+                try context.driver.setInputDevice(uid: deviceUID)
+            }
+            try installTapAndStart(on: context.driver)
+        } catch {
+            AirbandEventLog.shared.log("AVAudioEngine config change recovery failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func performWatchdogRecovery() {
+        let oldContext: (driver: any AudioEngineDriving, hadTap: Bool)? = stateLock.withLock {
+            watchdogWorkItem = nil
+            guard !isEngineStopped, !isRecovering, !didRunWatchdogRecovery else {
+                return nil
+            }
+            let hasFrames = processor.callbackCount > 0 && processor.inputFrameCount > 0
+            if hasFrames && driver.isRunning {
+                return nil
+            }
+            didRunWatchdogRecovery = true
+            isRecovering = true
+            let currentTap = tapInstalled
+            tapInstalled = false
+            configObserver?.invalidate()
+            configObserver = nil
+            return (driver, currentTap)
+        }
+        guard let oldContext else { return }
+        defer {
+            stateLock.withLock { isRecovering = false }
+        }
+
+        processor.recordWatchdogRecovery()
+        AirbandEventLog.shared.log(
+            "AVAudioEngine first-frame watchdog triggered (callbacks=\(processor.callbackCount), frames=\(processor.inputFrameCount), running=\(oldContext.driver.isRunning)); rebuilding session"
+        )
+
+        if oldContext.hadTap {
+            oldContext.driver.removeInputTap()
+        }
+        oldContext.driver.stopAndReset()
+
+        let stoppedNow = stateLock.withLock { isEngineStopped }
+        guard !stoppedNow else { return }
+
+        do {
+            let replacement = driverFactory()
+            if let deviceUID, !deviceUID.isEmpty {
+                try replacement.setInputDevice(uid: deviceUID)
+            }
+            stateLock.withLock {
+                driver = replacement
+            }
+            try installTapAndStart(on: replacement)
+        } catch {
+            AirbandEventLog.shared.log("AVAudioEngine watchdog rebuild failed: \(error.localizedDescription)")
+        }
+    }
+
+    @discardableResult
+    private func removeTapAndResetEngine() -> Bool {
+        let shouldTeardown = stateLock.withLock { () -> Bool in
+            guard !isEngineStopped else { return false }
+            isEngineStopped = true
+            watchdogWorkItem?.cancel()
+            watchdogWorkItem = nil
+            configObserver?.invalidate()
+            configObserver = nil
+            return true
+        }
+        guard shouldTeardown else { return false }
+
+        // Drain any in-flight config/watchdog recovery before inspecting running state and resetting.
+        recoveryQueue.sync {}
+
+        let (currentDriver, hadTap) = stateLock.withLock { () -> (any AudioEngineDriving, Bool) in
+            let tap = tapInstalled
+            tapInstalled = false
+            return (driver, tap)
+        }
+
+        let wasRunning = currentDriver.isRunning
+        if hadTap {
+            currentDriver.removeInputTap()
+        }
+        currentDriver.stopAndReset()
+        return wasRunning
     }
 }
 

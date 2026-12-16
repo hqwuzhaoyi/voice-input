@@ -80,6 +80,11 @@ final class AppCoordinator {
     private let requestInputMonitoringClosure: (@Sendable () -> Void)?
     private let openSystemSettingsClosure: (@Sendable (PermissionKind) -> Void)?
 
+    let startCooldownInterval: TimeInterval
+    let failureCooldownInterval: TimeInterval
+    let recordingStartTimeout: TimeInterval
+    private let uptimeProvider: @Sendable () -> TimeInterval
+
     // MARK: - Runtime Tasks & Transient Buffers
 
     private var isBootstrapping = true
@@ -91,7 +96,14 @@ final class AppCoordinator {
     private var autoDismissTask: Task<Void, Never>?
     private var updateTask: Task<Void, Never>?
     private var autoUpdateCheckTask: Task<Void, Never>?
+    private var activeStartTask: Task<Void, Never>?
+    private var activeOperationTask: Task<Void, Never>?
     private var lastAvailableRelease: AppUpdateRelease?
+
+    private var startGeneration: UInt64 = 0
+    private var activeAudioCaptureGeneration: UInt64?
+    private var lastRecordingEndedUptime: TimeInterval?
+    private var lastFailureUptime: TimeInterval?
 
     private var activeRealtimeSession: (any RealtimeTranscriptionSessionProtocol)?
     private var pendingPCMChunks: [Data] = []
@@ -124,7 +136,11 @@ final class AppCoordinator {
         requestMic: (@Sendable () async -> Bool)? = nil,
         requestAccessibility: (@Sendable () -> Void)? = nil,
         requestInputMonitoring: (@Sendable () -> Void)? = nil,
-        openSystemSettings: (@Sendable (PermissionKind) -> Void)? = nil
+        openSystemSettings: (@Sendable (PermissionKind) -> Void)? = nil,
+        startCooldownInterval: TimeInterval = 0.30,
+        failureCooldownInterval: TimeInterval = 0.50,
+        recordingStartTimeout: TimeInterval = 4.8,
+        uptimeProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.audioService = audioService
         self.hotkeyService = hotkeyService
@@ -151,6 +167,10 @@ final class AppCoordinator {
         self.requestAccessibilityClosure = requestAccessibility
         self.requestInputMonitoringClosure = requestInputMonitoring
         self.openSystemSettingsClosure = openSystemSettings
+        self.startCooldownInterval = startCooldownInterval
+        self.failureCooldownInterval = failureCooldownInterval
+        self.recordingStartTimeout = recordingStartTimeout
+        self.uptimeProvider = uptimeProvider
 
         self.settings = settingsStore.load()
         self.gatewayAPIKey = (try? keychain.read(key: .gatewayAPIKey)) ?? ""
@@ -198,6 +218,12 @@ final class AppCoordinator {
     func shutdown() {
         hotkeyEventsTask?.cancel()
         hotkeyEventsTask = nil
+        startGeneration &+= 1
+        activeStartTask?.cancel()
+        activeStartTask = nil
+        activeOperationTask?.cancel()
+        activeOperationTask = nil
+        activeAudioCaptureGeneration = nil
         autoUpdateCheckTask?.cancel()
         autoUpdateCheckTask = nil
         updateTask?.cancel()
@@ -218,53 +244,119 @@ final class AppCoordinator {
     // MARK: - Hotkey & Manual Dictation Actions
 
     func handleHotkeyEvent(_ event: HotkeyEvent) async {
+        let task = dispatchHotkeyEvent(event)
+        await task?.value
+    }
+
+    @discardableResult
+    private func dispatchHotkeyEvent(_ event: HotkeyEvent) -> Task<Void, Never>? {
         logEvent("热键事件: \(Self.describeHotkeyEvent(event))（当前状态: \(Self.describeHUDState(hudState))）")
         switch event {
         case .holdStarted:
-            guard canStartNewRecording else { return }
-            await beginRecording(locked: false)
+            if case .starting = hudState {
+                logEvent("忽略热键 holdStarted：录音启动进行中")
+                return nil
+            }
+            if activeStartTask != nil {
+                logEvent("忽略热键 holdStarted：录音启动进行中")
+                return nil
+            }
+            guard canStartNewRecording else { return nil }
+            guard !checkStartCooldown(trigger: "holdStarted") else { return nil }
+            return launchStartRecording(locked: false)
 
         case .holdEnded:
-            if case .recording(let locked, _, _) = hudState, !locked {
-                await finishRecordingAndDeliver()
+            if case .starting(let locked) = hudState, !locked {
+                return cancelPendingStart(reason: "启动阶段松开热键")
             }
+            if case .recording(let locked, _, _) = hudState, !locked {
+                let task = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.finishRecordingAndDeliver()
+                }
+                activeOperationTask = task
+                return task
+            }
+            return nil
 
         case .handsFreeToggled:
             switch hudState {
+            case .starting(let locked):
+                if locked {
+                    return cancelPendingStart(reason: "启动阶段取消免提")
+                }
+                return nil
             case .recording(let locked, _, _):
                 if locked {
-                    await finishRecordingAndDeliver()
+                    let task = Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        await self.finishRecordingAndDeliver()
+                    }
+                    activeOperationTask = task
+                    return task
                 }
+                return nil
             case .idle, .success, .error:
-                await beginRecording(locked: true)
+                guard activeStartTask == nil else {
+                    logEvent("忽略热键 handsFreeToggled：录音启动进行中")
+                    return nil
+                }
+                guard !checkStartCooldown(trigger: "handsFreeToggled") else { return nil }
+                return launchStartRecording(locked: true)
             case .transcribing, .polishing:
-                break
+                return nil
             }
 
         case .cancelPressed:
             switch hudState {
+            case .starting:
+                return cancelPendingStart(reason: "启动阶段按下 Esc 取消")
             case .recording:
-                await cancelRecording()
+                let task = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.cancelRecording()
+                }
+                activeOperationTask = task
+                return task
             case .error, .success:
                 dismissHUD()
+                return nil
             case .idle, .transcribing, .polishing:
-                break
+                return nil
             }
         }
     }
 
     func startManualRecording() async {
         guard canStartNewRecording else { return }
-        await beginRecording(locked: true)
+        guard !checkStartCooldown(trigger: "manualStart") else { return }
+        let task = launchStartRecording(locked: true)
+        await task.value
     }
 
     func stopManualRecording() async {
-        guard case .recording = hudState else { return }
-        await finishRecordingAndDeliver()
+        switch hudState {
+        case .recording:
+            await finishRecordingAndDeliver()
+        case .starting:
+            let task = cancelPendingStart(reason: "手动取消启动")
+            await task.value
+        case .idle, .transcribing, .polishing, .success, .error:
+            break
+        }
     }
 
     func cancelRecording() async {
+        if case .starting = hudState {
+            let task = cancelPendingStart(reason: "取消启动")
+            await task.value
+            return
+        }
         logEvent("取消录音")
+        startGeneration &+= 1
+        activeStartTask?.cancel()
+        activeStartTask = nil
+        activeAudioCaptureGeneration = nil
         autoDismissTask?.cancel()
         autoDismissTask = nil
         await teardownRealtimeSession()
@@ -272,6 +364,7 @@ final class AppCoordinator {
         await audioService.cancelRecording()
         airband.endRecordingSession()
         await mediaController.resumeIfPaused(afterDelayMilliseconds: 50)
+        lastRecordingEndedUptime = uptimeProvider()
         resetLiveMeters()
         hudState = .idle
     }
@@ -281,7 +374,7 @@ final class AppCoordinator {
         switch hudState {
         case .idle, .error, .success:
             break
-        case .recording, .transcribing, .polishing:
+        case .starting, .recording, .transcribing, .polishing:
             return
         }
 
@@ -300,38 +393,114 @@ final class AppCoordinator {
     func dismissHUD() {
         autoDismissTask?.cancel()
         autoDismissTask = nil
-        if case .recording = hudState {
+        switch hudState {
+        case .starting, .recording:
             Task { await cancelRecording() }
             return
+        case .idle, .transcribing, .polishing, .success, .error:
+            hudState = .idle
         }
-        hudState = .idle
     }
 
     // MARK: - Recording & Pipeline Internals
 
     private var canStartNewRecording: Bool {
+        if activeStartTask != nil {
+            return false
+        }
         switch hudState {
         case .idle, .success, .error:
             return true
-        case .recording, .transcribing, .polishing:
+        case .starting, .recording, .transcribing, .polishing:
             return false
         }
     }
 
-    private func beginRecording(locked: Bool) async {
+    private func checkStartCooldown(trigger: String) -> Bool {
+        let now = uptimeProvider()
+        if failureCooldownInterval > 0,
+           let failedAt = lastFailureUptime {
+            let elapsed = now - failedAt
+            if elapsed >= 0, elapsed < failureCooldownInterval {
+                let elapsedMs = Int((elapsed * 1000).rounded())
+                let limitMs = Int((failureCooldownInterval * 1000).rounded())
+                logEvent("启动防抖命中（失败冷却中，距上次失败 \(elapsedMs)ms < \(limitMs)ms，忽略 \(trigger)）")
+                return true
+            }
+        }
+        if startCooldownInterval > 0,
+           let endedAt = lastRecordingEndedUptime {
+            let elapsed = now - endedAt
+            if elapsed >= 0, elapsed < startCooldownInterval {
+                let elapsedMs = Int((elapsed * 1000).rounded())
+                let limitMs = Int((startCooldownInterval * 1000).rounded())
+                logEvent("启动防抖命中（距上次停录 \(elapsedMs)ms < \(limitMs)ms，忽略 \(trigger)）")
+                return true
+            }
+        }
+        return false
+    }
+
+    private func launchStartRecording(locked: Bool) -> Task<Void, Never> {
         autoDismissTask?.cancel()
         autoDismissTask = nil
+        startGeneration &+= 1
+        let gen = startGeneration
+        hudState = .starting(locked: locked)
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runStartRecording(locked: locked, generation: gen)
+        }
+        activeStartTask = task
+        return task
+    }
+
+    private func cancelPendingStart(reason: String) -> Task<Void, Never> {
+        logEvent("取消启动: \(reason)")
+        startGeneration &+= 1
+        let inFlightStart = activeStartTask
+        activeStartTask = nil
+        activeAudioCaptureGeneration = nil
+        inFlightStart?.cancel()
+        autoDismissTask?.cancel()
+        autoDismissTask = nil
+        resetLiveMeters()
+        hudState = .idle
+        lastRecordingEndedUptime = uptimeProvider()
+
+        let cleanupTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.teardownRealtimeSession()
+            self.cancelActiveRecordingTasks()
+            await self.audioService.cancelRecording()
+            self.airband.endRecordingSession()
+            await self.mediaController.resumeIfPaused(afterDelayMilliseconds: 50)
+        }
+        activeOperationTask = cleanupTask
+        return cleanupTask
+    }
+
+    private func runStartRecording(locked: Bool, generation gen: UInt64) async {
+        defer {
+            if startGeneration == gen {
+                activeStartTask = nil
+            }
+        }
+
         await teardownRealtimeSession()
         cancelActiveRecordingTasks()
         resetLiveMeters()
 
+        guard startGeneration == gen, !Task.isCancelled else { return }
+
         airband.beginRecordingSession()
         if settings.autoPauseMediaWhileRecording {
             let mustWaitForMediaPause = audioService.prefersMediaPauseBeforeStart(deviceUID: settings.selectedInputDeviceUID)
-            let pauseBeginUptime = ProcessInfo.processInfo.systemUptime
+            let pauseBeginUptime = uptimeProvider()
             let pausedMedia = await mediaController.pauseIfPlaying(waitForSilence: mustWaitForMediaPause)
             if pausedMedia {
-                let pauseWaitMs = Int(((ProcessInfo.processInfo.systemUptime - pauseBeginUptime) * 1000).rounded())
+                let pauseWaitMs = Int(((uptimeProvider() - pauseBeginUptime) * 1000).rounded())
                 if mustWaitForMediaPause {
                     logEvent("已自动暂停媒体播放（等待 \(pauseWaitMs)ms）")
                 } else {
@@ -342,31 +511,139 @@ final class AppCoordinator {
             await mediaController.cancelPendingResume()
         }
 
-        let startBeginUptime = ProcessInfo.processInfo.systemUptime
-        do {
-            try await audioService.startRecording(deviceUID: settings.selectedInputDeviceUID)
-        } catch {
+        guard startGeneration == gen, !Task.isCancelled else {
             airband.endRecordingSession()
             await mediaController.resumeIfPaused(afterDelayMilliseconds: 50)
-            logEvent("启动录音失败: \(error.localizedDescription)")
-            if settings.playSoundEffects { onSoundError?() }
-            hudState = .error(message: error.localizedDescription, canRetry: false)
             return
         }
 
-        let startElapsedMs = Int(((ProcessInfo.processInfo.systemUptime - startBeginUptime) * 1000).rounded())
-        let startedAt = Date()
-        hudState = .recording(locked: locked, startedAt: startedAt, liveTranscript: "")
-        let capturePath = audioService.lastCapturePathDescription
-        let pathSegment = capturePath.isEmpty ? "" : ", 路径=\(capturePath)"
-        logEvent("开始录音（mode=\(settings.transcriptionMode.rawValue), locked=\(locked)\(pathSegment), 启动=\(startElapsedMs)ms）")
-        if settings.playSoundEffects { onSoundStart?() }
+        activeAudioCaptureGeneration = gen
+        let startBeginUptime = uptimeProvider()
+        let outcome = await awaitAudioStartWithTimeout(
+            deviceUID: settings.selectedInputDeviceUID,
+            generation: gen,
+            timeout: recordingStartTimeout
+        )
 
-        startLevelStreamMonitor()
-
-        if settings.transcriptionMode == .realtimeWS {
-            startRealtimeStreamingPipeline()
+        guard startGeneration == gen, !Task.isCancelled else {
+            if activeAudioCaptureGeneration == gen {
+                activeAudioCaptureGeneration = nil
+            }
+            return
         }
+
+        switch outcome {
+        case .finished:
+            let startElapsedMs = Int(((uptimeProvider() - startBeginUptime) * 1000).rounded())
+            let startedAt = Date()
+            hudState = .recording(locked: locked, startedAt: startedAt, liveTranscript: "")
+            let capturePath = audioService.lastCapturePathDescription
+            let pathSegment = capturePath.isEmpty ? "" : ", 路径=\(capturePath)"
+            let startDiag = audioService.lastStartDiagnosticsSummary
+            let diagSegment = startDiag.isEmpty ? "" : ", \(startDiag)"
+            logEvent("开始录音（mode=\(settings.transcriptionMode.rawValue), locked=\(locked)\(pathSegment), 启动=\(startElapsedMs)ms\(diagSegment)）")
+            if settings.playSoundEffects { onSoundStart?() }
+
+            startLevelStreamMonitor()
+
+            if settings.transcriptionMode == .realtimeWS {
+                startRealtimeStreamingPipeline()
+            }
+
+        case .failed(let error):
+            if activeAudioCaptureGeneration == gen {
+                activeAudioCaptureGeneration = nil
+            }
+            lastFailureUptime = uptimeProvider()
+            airband.endRecordingSession()
+            await mediaController.resumeIfPaused(afterDelayMilliseconds: 50)
+            let startDiag = audioService.lastStartDiagnosticsSummary
+            let diagSegment = startDiag.isEmpty ? "" : "（\(startDiag)）"
+            logEvent("启动录音失败: \(error.localizedDescription)\(diagSegment)")
+            if settings.playSoundEffects { onSoundError?() }
+            hudState = .error(message: error.localizedDescription, canRetry: false)
+
+        case .timedOut:
+            startGeneration &+= 1
+            activeStartTask = nil
+            if activeAudioCaptureGeneration == gen {
+                activeAudioCaptureGeneration = nil
+            }
+            lastFailureUptime = uptimeProvider()
+            airband.endRecordingSession()
+            let timeoutMs = Int((recordingStartTimeout * 1000).rounded())
+            logEvent("启动录音超时（>\(timeoutMs)ms），已中止启动并自动清理")
+            if settings.playSoundEffects { onSoundError?() }
+            hudState = .error(message: "麦克风启动超时，请检查音频/蓝牙设备连接后重试。", canRetry: false)
+
+            let audio = audioService
+            let media = mediaController
+            Task { @MainActor in
+                await audio.cancelRecording()
+                await media.resumeIfPaused(afterDelayMilliseconds: 50)
+            }
+
+        case .cancelled:
+            if activeAudioCaptureGeneration == gen {
+                activeAudioCaptureGeneration = nil
+            }
+        }
+    }
+
+    private func awaitAudioStartWithTimeout(
+        deviceUID: String?,
+        generation gen: UInt64,
+        timeout: TimeInterval
+    ) async -> StartRaceOutcome {
+        guard !Task.isCancelled else { return .cancelled }
+
+        let box = StartContinuationBox()
+        let audio = audioService
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                box.store(continuation)
+
+                let timeoutTask: Task<Void, Never>?
+                if timeout > 0 {
+                    timeoutTask = Task {
+                        try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                        _ = box.tryResolve(with: .timedOut)
+                    }
+                } else {
+                    timeoutTask = nil
+                }
+
+                Task { @MainActor [weak self] in
+                    do {
+                        try await audio.startRecording(deviceUID: deviceUID)
+                        timeoutTask?.cancel()
+                        if !box.tryResolve(with: .finished) {
+                            await self?.cleanupStaleAudioStart(fromGeneration: gen)
+                        }
+                    } catch {
+                        timeoutTask?.cancel()
+                        if !box.tryResolve(with: .failed(error)) {
+                            await self?.cleanupStaleAudioStart(fromGeneration: gen)
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            _ = box.tryResolve(with: .cancelled)
+        }
+    }
+
+    private func cleanupStaleAudioStart(fromGeneration gen: UInt64) async {
+        guard activeAudioCaptureGeneration == nil || activeAudioCaptureGeneration == gen else {
+            return
+        }
+        if activeAudioCaptureGeneration == gen {
+            activeAudioCaptureGeneration = nil
+        }
+        await audioService.cancelRecording()
+        airband.endRecordingSession()
+        await mediaController.resumeIfPaused(afterDelayMilliseconds: 50)
     }
 
     private func finishRecordingAndDeliver() async {
@@ -403,14 +680,20 @@ final class AppCoordinator {
         do {
             // Stop first so AudioRecordingService flushes any trailing 24 kHz chunk into pcmChunkStream.
             recording = try await audioService.stopRecording()
+            activeAudioCaptureGeneration = nil
+            lastRecordingEndedUptime = uptimeProvider()
             airband.endRecordingSession()
             await mediaController.resumeIfPaused(afterDelayMilliseconds: resumeDelay)
             let tailSegment = tailDelayMs > 0 ? ", 尾采=\(tailDelayMs)ms" : ""
             logEvent("结束录音: \(String(format: "%.2fs", recording.duration)), \(recording.byteCount) B\(tailSegment)")
         } catch {
+            activeAudioCaptureGeneration = nil
+            lastFailureUptime = uptimeProvider()
             airband.endRecordingSession()
             await mediaController.resumeIfPaused(afterDelayMilliseconds: resumeDelay)
-            logEvent("停止录音失败: \(error.localizedDescription)")
+            let stopDiag = audioService.lastStopDiagnosticsSummary
+            let diagSegment = stopDiag.isEmpty ? "" : "（\(stopDiag)）"
+            logEvent("停止录音失败: \(error.localizedDescription)\(diagSegment)")
             pcmForwardTask?.cancel()
             pcmForwardTask = nil
             await teardownRealtimeSession()
@@ -666,7 +949,7 @@ final class AppCoordinator {
         switch hudState {
         case .recording, .transcribing:
             return true
-        case .idle, .polishing, .success, .error:
+        case .idle, .starting, .polishing, .success, .error:
             return false
         }
     }
@@ -758,7 +1041,7 @@ final class AppCoordinator {
         hotkeyEventsTask = Task { @MainActor [weak self] in
             for await event in stream {
                 guard let self, !Task.isCancelled else { break }
-                await self.handleHotkeyEvent(event)
+                _ = self.dispatchHotkeyEvent(event)
             }
         }
     }
@@ -804,6 +1087,7 @@ final class AppCoordinator {
     private static func describeHUDState(_ state: HUDState) -> String {
         switch state {
         case .idle: return "idle"
+        case .starting(let locked): return locked ? "starting(locked)" : "starting(hold)"
         case .recording(let locked, _, _): return locked ? "recording(locked)" : "recording(hold)"
         case .transcribing: return "transcribing"
         case .polishing: return "polishing"
@@ -1056,5 +1340,53 @@ final class AppCoordinator {
             let sourceIdx = min(bands.count - 1, idx * bands.count / targetCount)
             return min(max(bands[sourceIdx], 0), 1)
         }
+    }
+}
+
+private enum StartRaceOutcome: Sendable {
+    case finished
+    case failed(Error)
+    case timedOut
+    case cancelled
+}
+
+private final class StartContinuationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<StartRaceOutcome, Never>?
+    private var pendingOutcome: StartRaceOutcome?
+    private var hasSettled = false
+
+    func store(_ continuation: CheckedContinuation<StartRaceOutcome, Never>) {
+        let early: StartRaceOutcome? = lock.withLock {
+            if let outcome = pendingOutcome {
+                pendingOutcome = nil
+                return outcome
+            }
+            self.continuation = continuation
+            return nil
+        }
+        if let early {
+            continuation.resume(returning: early)
+        }
+    }
+
+    @discardableResult
+    func tryResolve(with outcome: StartRaceOutcome) -> Bool {
+        let result: (accepted: Bool, cont: CheckedContinuation<StartRaceOutcome, Never>?) = lock.withLock {
+            guard !hasSettled else {
+                return (false, nil)
+            }
+            hasSettled = true
+            if let existing = continuation {
+                continuation = nil
+                return (true, existing)
+            }
+            pendingOutcome = outcome
+            return (true, nil)
+        }
+        if let cont = result.cont {
+            cont.resume(returning: outcome)
+        }
+        return result.accepted
     }
 }

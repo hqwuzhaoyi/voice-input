@@ -8,6 +8,11 @@ struct MenuBarPopoverView: View {
 
     @Environment(\.openWindow) private var openWindow
 
+    private var isStarting: Bool {
+        if case .starting = coordinator.hudState { return true }
+        return false
+    }
+
     private var isRecording: Bool {
         if case .recording = coordinator.hudState { return true }
         return false
@@ -71,7 +76,14 @@ struct MenuBarPopoverView: View {
 
             Spacer(minLength: 4)
 
-            if isRecording {
+            if isStarting {
+                ProgressView()
+                    .controlSize(.mini)
+
+                PopoverIconButton(systemImage: "xmark", help: "取消启动") {
+                    Task { await coordinator.cancelRecording() }
+                }
+            } else if isRecording {
                 Button {
                     Task { await coordinator.stopManualRecording() }
                 } label: {

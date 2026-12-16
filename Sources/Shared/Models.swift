@@ -428,6 +428,7 @@ enum DeliveryOutcome: Codable, Equatable, Hashable, Sendable {
 /// Visual & behavioral state machine for the floating recording HUD capsule.
 enum HUDState: Equatable, Sendable {
     case idle
+    case starting(locked: Bool)
     case recording(locked: Bool, startedAt: Date, liveTranscript: String = "")
     case transcribing
     case polishing

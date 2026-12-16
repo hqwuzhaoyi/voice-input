@@ -9,9 +9,16 @@ extension AppCoordinator {
         let initialSettings = settingsStore.load()
         let soundPlayer = SoundFeedbackPlayer()
         let inputKeeper = InputKeeper()
+        let airband = AirbandController(inputKeeper: inputKeeper, initialSettings: initialSettings)
+        let audioService = AudioRecordingService(
+            sharedInputKeeper: inputKeeper,
+            fallbackPreparationHandler: { [weak airband] in
+                await airband?.prepareForFallbackCapture()
+            }
+        )
 
         return AppCoordinator(
-            audioService: AudioRecordingService(sharedInputKeeper: inputKeeper),
+            audioService: audioService,
             hotkeyService: HotkeyMonitorService(settings: initialSettings),
             pasteController: PasteController(),
             gatewayClient: VoiceGatewayClient(),
@@ -20,7 +27,7 @@ extension AppCoordinator {
             keychain: KeychainStore(),
             settingsStore: settingsStore,
             historyStore: HistoryStore(),
-            airband: AirbandController(inputKeeper: inputKeeper, initialSettings: initialSettings),
+            airband: airband,
             mediaController: MediaPlaybackController(),
             updateService: GitHubUpdateService(),
             onTerminateForUpdate: { NSApplication.shared.terminate(nil) },

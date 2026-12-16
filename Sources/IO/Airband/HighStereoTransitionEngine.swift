@@ -32,6 +32,8 @@ struct HighStereoTimingConfig: Sendable {
     var audioPauseRecheckDelay: TimeInterval = 0.120
     /// Extra device rescans after an engage, to pick up the sample rate once the link settles.
     var postEngageRefreshDelays: [TimeInterval] = [0.35, 1.05]
+    /// Debounce window after a recording ends before restarting InputKeeper or cycling btfo for 24 kHz recovery.
+    var postRecordingRecoveryDelay: TimeInterval = 1.8
 
     static let `default` = HighStereoTimingConfig()
 }
@@ -100,6 +102,19 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
     /// captures do not contend with a newly starting IOProc mid-session.
     func setRecordingActive(_ active: Bool) {
         recordingLock.withLock { recordingActive = active }
+    }
+
+    /// Suppresses future keeper starts, releases any active `InputKeeper` IOProc, and drains in-flight
+    /// keeper/engage transitions on `queue` up to `drainTimeout` before fallback `AVAudioEngine` capture starts.
+    func prepareForFallbackCapture(drainTimeout: TimeInterval = 0.5) {
+        recordingLock.withLock { recordingActive = true }
+        keeper.stopHolding()
+        let semaphore = DispatchSemaphore(value: 0)
+        queue.async { [self] in
+            keeper.stopHolding()
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + drainTimeout)
     }
 
     func engage(

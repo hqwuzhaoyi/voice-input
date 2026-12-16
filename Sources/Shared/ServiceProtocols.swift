@@ -51,6 +51,12 @@ protocol AudioRecordingServicing: Sendable {
     /// Optional diagnostic description of the most recently started capture path (e.g. "直通预热/48kHz").
     var lastCapturePathDescription: String { get }
 
+    /// Optional segmented timing and device diagnostic summary from the most recent start attempt.
+    var lastStartDiagnosticsSummary: String { get }
+
+    /// Optional capture callback/frame/error diagnostic summary from the most recent stop attempt.
+    var lastStopDiagnosticsSummary: String { get }
+
     /// Device-aware trailing capture grace window to wait before stopping audio capture on key release.
     var recommendedStopTailDelay: TimeInterval { get }
 
@@ -73,6 +79,8 @@ protocol AudioRecordingServicing: Sendable {
 
 extension AudioRecordingServicing {
     var lastCapturePathDescription: String { "" }
+    var lastStartDiagnosticsSummary: String { "" }
+    var lastStopDiagnosticsSummary: String { "" }
     var recommendedStopTailDelay: TimeInterval { 0 }
     func prefersMediaPauseBeforeStart(deviceUID _: String?) -> Bool { false }
 }

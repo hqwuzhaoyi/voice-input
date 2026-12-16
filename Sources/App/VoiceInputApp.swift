@@ -30,7 +30,7 @@ struct VoiceInputApp: App {
 
     private var menuBarSymbolName: String {
         switch appDelegate.coordinator.hudState {
-        case .recording:
+        case .starting, .recording:
             return "waveform.circle.fill"
         case .transcribing, .polishing:
             return "ellipsis.circle"

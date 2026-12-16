@@ -15,6 +15,7 @@ protocol LiveInputCaptureSharing: AnyObject, Sendable {
         handler: @escaping @Sendable (UnsafePointer<AudioBufferList>) -> Void
     ) -> UUID?
     func detachCaptureTap(id: UUID)
+    func stopHolding()
 }
 
 /// Keeps an AirPods CoreAudio input device warm for <100ms mic startup by attaching a zero-stream
@@ -201,6 +202,10 @@ final class InputKeeper: LiveInputCaptureSharing, @unchecked Sendable {
             captureSinkLock.withLock { sink in
                 if sink?.id == id { sink = nil }
             }
+            AirbandEventLog.shared.log(
+                "InputKeeper: enabling input stream failed on device \(deviceID); releasing zero-stream hold"
+            )
+            stopHoldingLocked()
             return nil
         }
 
