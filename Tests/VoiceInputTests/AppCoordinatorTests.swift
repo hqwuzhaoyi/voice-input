@@ -697,6 +697,66 @@ final class AppCoordinatorTests: XCTestCase {
         })
     }
 
+    // MARK: - Pipeline Timing Export (AppSettings.pipelineTimingExport)
+    //
+    // Two coordinator-level tests only: the switch off writes nothing, the switch on writes one line.
+    // The numeric field assertions live in PipelineTimingTests against `PipelineTimingRecording`
+    // with a hand-advanced clock; driving exact durations through the coordinator needs to gate
+    // awaited stages, and `handleHotkeyEvent` awaits the whole pipeline, which deadlocked those tests.
+
+    func testPipelineTimingSwitchOffWritesNoFile() async throws {
+        let deps = MockDependencies()
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vi-timing-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var settings = AppSettings.default
+        deps.settingsStore.stored = settings
+        let coordinator = deps.makeCoordinator(timingSink: JSONLineSink(fileURL: DiagnosticsFiles.timingFile(in: directory)))
+        await coordinator.start()
+
+        await coordinator.handleHotkeyEvent(.holdStarted)
+        await coordinator.handleHotkeyEvent(.holdEnded)
+
+        XCTAssertEqual(coordinator.hudState, .success(result: .pasted, preview: "ok"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path), "off switch must not create anything")
+    }
+
+    func testPipelineTimingSwitchOnWritesOneDecodableLinePerDictation() async throws {
+        let deps = MockDependencies()
+        deps.gateway.nextResult = .success(STTResult(text: "计时测试", provider: "openai", latencyMs: 999))
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vi-timing-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var settings = AppSettings.default
+        settings.pipelineTimingExport = true
+        deps.settingsStore.stored = settings
+        let fileURL = DiagnosticsFiles.timingFile(in: directory)
+        let coordinator = deps.makeCoordinator(timingSink: JSONLineSink(fileURL: fileURL))
+        await coordinator.start()
+
+        for _ in 0..<2 {
+            await coordinator.handleHotkeyEvent(.holdStarted)
+            await coordinator.handleHotkeyEvent(.holdEnded)
+            if case .success = coordinator.hudState {} else {
+                XCTFail("Expected .success, got \(coordinator.hudState)")
+            }
+        }
+
+        let text = try String(contentsOf: fileURL, encoding: .utf8)
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+        XCTAssertEqual(lines.count, 2, "one JSON line per finished dictation")
+        let record = try JSONDecoder().decode(PipelineTiming.self, from: Data(lines[0].utf8))
+        XCTAssertEqual(record.schema, 1)
+        XCTAssertEqual(record.stopTrigger, "hold")
+        XCTAssertEqual(record.mode, PipelineTiming.modeHTTP)
+        XCTAssertEqual(record.outcome, PipelineTiming.outcomePasted)
+        // Real clock here, so only ordering is asserted: the stop-to-deliver total covers the HTTP stage.
+        XCTAssertGreaterThanOrEqual(record.holdToInsertMs, 0)
+        XCTAssertGreaterThanOrEqual(record.holdToInsertMs - (record.httpMs ?? 0), 0)
+        XCTAssertEqual(record.events, PipelineTiming.EventCounts(), "HTTP mode carries no Realtime events")
+        XCTAssertNil(record.committed, "no Realtime session, so no commit decision")
+    }
+
     private func waitUntil(
         _ description: String,
         timeout: TimeInterval = 2.0,
@@ -736,7 +796,9 @@ private final class MockDependencies {
         failureCooldownInterval: TimeInterval = 0,
         recordingStartTimeout: TimeInterval = 4.8,
         uptimeProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-        useDefaults: Bool = false
+        useDefaults: Bool = false,
+        pipelineClock: any PipelineClock = ContinuousPipelineClock(),
+        timingSink: JSONLineSink? = nil
     ) -> AppCoordinator {
         if useDefaults {
             return AppCoordinator(
@@ -776,7 +838,9 @@ private final class MockDependencies {
             startCooldownInterval: startCooldownInterval,
             failureCooldownInterval: failureCooldownInterval,
             recordingStartTimeout: recordingStartTimeout,
-            uptimeProvider: uptimeProvider
+            uptimeProvider: uptimeProvider,
+            pipelineClock: pipelineClock,
+            timingSink: timingSink
         )
     }
 }
@@ -1043,10 +1107,21 @@ private final class MockRealtimeSession: RealtimeTranscriptionSessionProtocol, @
         var finishText: String = ""
         var finishError: Error?
         var didCancel = false
+        var timingSnapshot = RealtimeTimingSnapshot(
+            committed: false, uncommittedBytes: 0, currentSegmentChars: 0, completedEventCount: 0, hasCompletedSegment: false
+        )
     }
 
     var receivedChunks: [Data] { lock.withLock { $0.receivedChunks } }
     var didCancel: Bool { lock.withLock { $0.didCancel } }
+
+    var timingSnapshot: RealtimeTimingSnapshot {
+        get async { lock.withLock { $0.timingSnapshot } }
+    }
+
+    func setTimingSnapshot(_ snapshot: RealtimeTimingSnapshot) {
+        lock.withLock { $0.timingSnapshot = snapshot }
+    }
 
     var finishText: String {
         get { lock.withLock { $0.finishText } }

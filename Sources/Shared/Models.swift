@@ -195,6 +195,10 @@ struct AppSettings: Codable, Equatable, Sendable {
     var airbandShowMenuBarBadge: Bool
     var airbandSelectedOutputUID: String?
 
+    // Diagnostics (experiment switches, off by default; write nothing when off)
+    var pipelineTimingExport: Bool
+    var realtimeFrameDump: Bool
+
     static let `default` = AppSettings()
 
     init(
@@ -231,7 +235,9 @@ struct AppSettings: Codable, Equatable, Sendable {
         airbandIdleTimeout: AirbandIdleTimeout = .tenMinutes,
         airbandDeferReleaseWhilePlaying: Bool = true,
         airbandShowMenuBarBadge: Bool = false,
-        airbandSelectedOutputUID: String? = nil
+        airbandSelectedOutputUID: String? = nil,
+        pipelineTimingExport: Bool = false,
+        realtimeFrameDump: Bool = false
     ) {
         self.gatewayBaseURL = gatewayBaseURL
         self.sttModel = sttModel
@@ -267,6 +273,8 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.airbandDeferReleaseWhilePlaying = airbandDeferReleaseWhilePlaying
         self.airbandShowMenuBarBadge = airbandShowMenuBarBadge
         self.airbandSelectedOutputUID = airbandSelectedOutputUID
+        self.pipelineTimingExport = pipelineTimingExport
+        self.realtimeFrameDump = realtimeFrameDump
     }
 
     init(from decoder: Decoder) throws {
@@ -317,6 +325,9 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.airbandDeferReleaseWhilePlaying = try container.decodeIfPresent(Bool.self, forKey: .airbandDeferReleaseWhilePlaying) ?? defaults.airbandDeferReleaseWhilePlaying
         self.airbandShowMenuBarBadge = try container.decodeIfPresent(Bool.self, forKey: .airbandShowMenuBarBadge) ?? defaults.airbandShowMenuBarBadge
         self.airbandSelectedOutputUID = try container.decodeIfPresent(String.self, forKey: .airbandSelectedOutputUID)
+
+        self.pipelineTimingExport = try container.decodeIfPresent(Bool.self, forKey: .pipelineTimingExport) ?? defaults.pipelineTimingExport
+        self.realtimeFrameDump = try container.decodeIfPresent(Bool.self, forKey: .realtimeFrameDump) ?? defaults.realtimeFrameDump
     }
 
     /// Combines custom glossary terms and `sttPromptSuffix` into the `prompt` field

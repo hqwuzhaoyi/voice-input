@@ -5,9 +5,17 @@ final class RealtimeTranscriptionClient: RealtimeTranscriptionClientProtocol, Se
     static let defaultTranscriptionModel = "gpt-4o-transcribe"
 
     private let session: URLSession
+    private let frameDumpDirectory: URL?
+    private let clock: any PipelineClock
 
-    init(session: URLSession = .shared) {
+    init(
+        session: URLSession = .shared,
+        frameDumpDirectory: URL? = nil,
+        clock: any PipelineClock = ContinuousPipelineClock()
+    ) {
         self.session = session
+        self.frameDumpDirectory = frameDumpDirectory
+        self.clock = clock
     }
 
     /// Resolves configured Realtime model IDs into a pure transcription model,
@@ -76,7 +84,19 @@ final class RealtimeTranscriptionClient: RealtimeTranscriptionClientProtocol, Se
         }
 
         let task = session.webSocketTask(with: request)
-        let realtimeSession = RealtimeTranscriptionSession(webSocketTask: task, settings: settings)
+        let frameDumper: RealtimeFrameDumper?
+        if settings.realtimeFrameDump {
+            let directory = frameDumpDirectory ?? DiagnosticsFiles.framesDirectory(in: DiagnosticsFiles.directory())
+            frameDumper = RealtimeFrameDumper(directory: directory, clock: clock)
+        } else {
+            frameDumper = nil
+        }
+        let realtimeSession = RealtimeTranscriptionSession(
+            webSocketTask: task,
+            settings: settings,
+            frameDumper: frameDumper,
+            clock: clock
+        )
         try await realtimeSession.start()
         return realtimeSession
     }
@@ -108,6 +128,10 @@ struct RealtimeTranscriptAccumulator: Sendable {
     private(set) var isFinalizing: Bool = false
     private(set) var useLegacySchema: Bool = false
     private(set) var didRetryLegacySchema: Bool = false
+    /// Counts of Realtime server events observed by this accumulator.
+    private(set) var eventCounts = PipelineTiming.EventCounts()
+    /// Number of `conversation.item.input_audio_transcription.completed` events handled.
+    var completedCount: Int { eventCounts.completed }
 
     mutating func recordAppendedAudio(byteCount: Int) {
         guard byteCount > 0 else { return }
@@ -160,7 +184,16 @@ struct RealtimeTranscriptAccumulator: Sendable {
             }
             return []
 
+        case "input_audio_buffer.speech_started":
+            eventCounts.speechStarted += 1
+            return []
+
+        case "input_audio_buffer.speech_stopped":
+            eventCounts.speechStopped += 1
+            return []
+
         case "conversation.item.input_audio_transcription.delta":
+            eventCounts.delta += 1
             guard let delta = object["delta"] as? String, !delta.isEmpty else {
                 return []
             }
@@ -176,6 +209,7 @@ struct RealtimeTranscriptAccumulator: Sendable {
             ]
 
         case "conversation.item.input_audio_transcription.completed":
+            eventCounts.completed += 1
             let transcript = object["transcript"] as? String
             if let itemID = object["item_id"] as? String, !itemID.isEmpty {
                 registerItemIDIfNeeded(itemID)
@@ -209,6 +243,7 @@ struct RealtimeTranscriptAccumulator: Sendable {
             return actions
 
         case "conversation.item.input_audio_transcription.failed":
+            eventCounts.failed += 1
             let errorDict = object["error"] as? [String: Any]
             let rawMsg = ((errorDict?["message"] as? String) ?? "Realtime 转写失败")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -345,11 +380,19 @@ final class RealtimeTranscriptionSession: RealtimeTranscriptionSessionProtocol, 
     private let continuation: AsyncStream<RealtimeTranscriptEvent>.Continuation
     private let webSocketTask: URLSessionWebSocketTask
     private let settings: AppSettings
-    private let state = RealtimeSessionState()
+    private let frameDumper: RealtimeFrameDumper?
+    private let state: RealtimeSessionState
 
-    init(webSocketTask: URLSessionWebSocketTask, settings: AppSettings) {
+    init(
+        webSocketTask: URLSessionWebSocketTask,
+        settings: AppSettings,
+        frameDumper: RealtimeFrameDumper? = nil,
+        clock: any PipelineClock = ContinuousPipelineClock()
+    ) {
         self.webSocketTask = webSocketTask
         self.settings = settings
+        self.frameDumper = frameDumper
+        self.state = RealtimeSessionState(clock: clock)
         let (stream, continuation) = AsyncStream<RealtimeTranscriptEvent>.makeStream()
         self.events = stream
         self.continuation = continuation
@@ -367,6 +410,7 @@ final class RealtimeTranscriptionSession: RealtimeTranscriptionSessionProtocol, 
         let gaPayload = try Self.buildSessionUpdateJSON(settings: settings, legacySchema: false)
         do {
             try await webSocketTask.send(.string(gaPayload))
+            await frameDumper?.recordOutgoingEvent(type: "session.update")
         } catch {
             await cancel()
             throw VoiceInputError.realtimeConnectionFailed(error.localizedDescription)
@@ -382,6 +426,7 @@ final class RealtimeTranscriptionSession: RealtimeTranscriptionSessionProtocol, 
         do {
             try await webSocketTask.send(.string(payload))
             await state.recordAppendedAudio(byteCount: pcm16Data.count)
+            await frameDumper?.recordOutgoingAudio(bytes: pcm16Data.count)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -390,12 +435,20 @@ final class RealtimeTranscriptionSession: RealtimeTranscriptionSessionProtocol, 
     }
 
     func commitAndFinish() async throws -> String {
-        let plan = await state.beginFinalizing()
+        let finalized = await state.beginFinalizingWithMetrics()
+        let plan = finalized.plan
+        await frameDumper?.recordClientDecision(
+            shouldCommit: plan.shouldCommit,
+            shouldWait: plan.shouldWaitForTranscription,
+            uncommittedBytes: finalized.uncommittedBytes,
+            currentSegmentChars: finalized.currentSegmentChars
+        )
 
         if plan.shouldCommit {
             do {
                 let commitPayload = try Self.buildJSONString(["type": "input_audio_buffer.commit"])
                 try await webSocketTask.send(.string(commitPayload))
+                await frameDumper?.recordOutgoingEvent(type: "input_audio_buffer.commit")
             } catch is CancellationError {
                 await cleanupTransport()
                 throw CancellationError()
@@ -450,6 +503,10 @@ final class RealtimeTranscriptionSession: RealtimeTranscriptionSessionProtocol, 
         continuation.finish()
     }
 
+    var timingSnapshot: RealtimeTimingSnapshot {
+        get async { await state.timingSnapshot() }
+    }
+
     // MARK: - Receive Loop & Waiters
 
     private func runReceiveLoop() async {
@@ -479,6 +536,7 @@ final class RealtimeTranscriptionSession: RealtimeTranscriptionSessionProtocol, 
                 continue
             }
 
+            await frameDumper?.recordIncomingEventData(data)
             let actions = await state.processEventData(data)
             for action in actions {
                 switch action {
@@ -499,6 +557,7 @@ final class RealtimeTranscriptionSession: RealtimeTranscriptionSessionProtocol, 
         do {
             let legacyPayload = try Self.buildSessionUpdateJSON(settings: settings, legacySchema: true)
             try await webSocketTask.send(.string(legacyPayload))
+            await frameDumper?.recordOutgoingEvent(type: "transcription_session.update")
         } catch {
             let msg = error.localizedDescription
             continuation.yield(.error(msg))
@@ -599,6 +658,148 @@ final class RealtimeTranscriptionSession: RealtimeTranscriptionSessionProtocol, 
     }
 }
 
+// MARK: - Realtime Frame Dumper (Diagnostics, Default Off)
+
+/// Writes one JSON line per Realtime session frame/decision into
+/// `<directory>/<ISO timestamp>.jsonl` when `AppSettings.realtimeFrameDump` is enabled.
+///
+/// Audio bytes, API keys, and request headers are never passed in or written out.
+actor RealtimeFrameDumper {
+    static let retainedPayloadEventTypes: Set<String> = [
+        "conversation.item.input_audio_transcription.delta",
+        "conversation.item.input_audio_transcription.completed",
+        "conversation.item.input_audio_transcription.failed",
+        "input_audio_buffer.speech_started",
+        "input_audio_buffer.speech_stopped"
+    ]
+
+    nonisolated let fileURL: URL
+
+    private let clock: any PipelineClock
+    private let openedAt: ContinuousClock.Instant
+    private let directory: URL
+    private var prepared = false
+    private var writeFailed = false
+
+    init(
+        directory: URL,
+        clock: any PipelineClock = ContinuousPipelineClock(),
+        wallClock: Date = Date()
+    ) {
+        self.directory = directory
+        self.clock = clock
+        self.openedAt = clock.now()
+        self.fileURL = Self.makeSessionFileURL(in: directory, wallClock: wallClock)
+    }
+
+    func recordOutgoingAudio(bytes: Int) {
+        writeLine([
+            "t_us": elapsedMicroseconds(),
+            "dir": "out",
+            "kind": "audio",
+            "bytes": bytes
+        ])
+    }
+
+    func recordOutgoingEvent(type: String) {
+        writeLine([
+            "t_us": elapsedMicroseconds(),
+            "dir": "out",
+            "kind": "event",
+            "type": type
+        ])
+    }
+
+    func recordIncomingEventData(_ data: Data) {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = object["type"] as? String
+        else {
+            return
+        }
+
+        var line: [String: Any] = [
+            "t_us": elapsedMicroseconds(),
+            "dir": "in",
+            "kind": "event",
+            "type": type
+        ]
+        if Self.retainedPayloadEventTypes.contains(type) {
+            line["payload"] = object
+        }
+        writeLine(line)
+    }
+
+    func recordClientDecision(
+        shouldCommit: Bool,
+        shouldWait: Bool,
+        uncommittedBytes: Int,
+        currentSegmentChars: Int
+    ) {
+        writeLine([
+            "t_us": elapsedMicroseconds(),
+            "kind": "client",
+            "decision": [
+                "shouldCommit": shouldCommit,
+                "shouldWait": shouldWait,
+                "uncommittedBytes": uncommittedBytes,
+                "currentSegmentChars": currentSegmentChars
+            ]
+        ])
+    }
+
+    private func elapsedMicroseconds() -> Int64 {
+        let components = openedAt.duration(to: clock.now()).components
+        let secondsPart = components.seconds.multipliedReportingOverflow(by: 1_000_000)
+        if secondsPart.overflow {
+            return components.seconds < 0 ? 0 : Int64.max
+        }
+        let micros = secondsPart.partialValue + components.attoseconds / 1_000_000_000_000
+        return max(0, micros)
+    }
+
+    private func writeLine(_ object: [String: Any]) {
+        guard !writeFailed else { return }
+        guard JSONSerialization.isValidJSONObject(object),
+              var encoded = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        else {
+            return
+        }
+        encoded.append(0x0A)
+
+        do {
+            if !prepared {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                prepared = true
+            }
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                let handle = try FileHandle(forWritingTo: fileURL)
+                defer { try? handle.close() }
+                try handle.seekToEnd()
+                try handle.write(contentsOf: encoded)
+            } else {
+                try encoded.write(to: fileURL, options: .atomic)
+            }
+        } catch {
+            // Diagnostics are best-effort; never interrupt dictation if disk writes fail.
+            writeFailed = true
+        }
+    }
+
+    private static func makeSessionFileURL(in directory: URL, wallClock: Date) -> URL {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let stem = formatter.string(from: wallClock).replacingOccurrences(of: ":", with: "-")
+        var candidate = directory.appendingPathComponent("\(stem).jsonl", isDirectory: false)
+        var suffix = 1
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = directory.appendingPathComponent("\(stem)-\(suffix).jsonl", isDirectory: false)
+            suffix += 1
+        }
+        return candidate
+    }
+}
+
 // MARK: - Internal Thread-Safe Actor
 
 private actor RealtimeSessionState {
@@ -607,11 +808,23 @@ private actor RealtimeSessionState {
         case emitError(String)
     }
 
+    struct FinalizeMetrics: Sendable {
+        let plan: (shouldCommit: Bool, shouldWaitForTranscription: Bool, useLegacySchema: Bool)
+        let uncommittedBytes: Int
+        let currentSegmentChars: Int
+    }
+
+    private let clock: any PipelineClock
     private var accumulator = RealtimeTranscriptAccumulator()
     private var receiveTask: Task<Void, Never>?
     private var finalizeWaiter: CheckedContinuation<Void, Error>?
     private var isClosed = false
     private var pendingFinalizeResult: Result<Void, Error>?
+    private var lastCompletedInstant: ContinuousClock.Instant?
+
+    init(clock: any PipelineClock = ContinuousPipelineClock()) {
+        self.clock = clock
+    }
 
     func setReceiveTask(_ task: Task<Void, Never>) {
         if isClosed {
@@ -629,12 +842,24 @@ private actor RealtimeSessionState {
         accumulator.recordAppendedAudio(byteCount: byteCount)
     }
 
-    func beginFinalizing() -> (shouldCommit: Bool, shouldWaitForTranscription: Bool, useLegacySchema: Bool) {
-        accumulator.beginFinalizing()
+    func beginFinalizingWithMetrics() -> FinalizeMetrics {
+        let uncommittedBytes = accumulator.uncommittedBytes
+        let currentSegmentChars = accumulator.currentSegment.count
+        let plan = accumulator.beginFinalizing()
+        return FinalizeMetrics(
+            plan: plan,
+            uncommittedBytes: uncommittedBytes,
+            currentSegmentChars: currentSegmentChars
+        )
     }
 
     func processEventData(_ data: Data) -> [RealtimeTranscriptAccumulator.Action] {
-        accumulator.processEventData(data)
+        let beforeCompleted = accumulator.eventCounts.completed
+        let actions = accumulator.processEventData(data)
+        if accumulator.eventCounts.completed > beforeCompleted {
+            lastCompletedInstant = clock.now()
+        }
+        return actions
     }
 
     func installFinalizeWaiter(_ continuation: CheckedContinuation<Void, Error>) {
@@ -661,6 +886,21 @@ private actor RealtimeSessionState {
 
     func finishAndSnapshotText() -> String {
         accumulator.fullJoinedText
+    }
+
+    func timingSnapshot() -> RealtimeTimingSnapshot {
+        RealtimeTimingSnapshot(
+            committed: accumulator.isFinalizing ? accumulator.awaitingManualCommit : accumulator.uncommittedBytes >= 4_800,
+            uncommittedBytes: accumulator.uncommittedBytes,
+            currentSegmentChars: accumulator.currentSegment.count,
+            completedEventCount: accumulator.completedCount,
+            hasCompletedSegment: accumulator.completedCount > 0,
+            speechStartedEventCount: accumulator.eventCounts.speechStarted,
+            speechStoppedEventCount: accumulator.eventCounts.speechStopped,
+            deltaEventCount: accumulator.eventCounts.delta,
+            failedEventCount: accumulator.eventCounts.failed,
+            lastCompletedInstant: lastCompletedInstant
+        )
     }
 
     func handleTransportFailure(_ message: String) -> TransportFailureOutcome {
