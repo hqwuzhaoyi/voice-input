@@ -143,7 +143,21 @@ struct PipelineTimingRecording {
         committed = snapshot.committed
         uncommittedBytesAtStop = snapshot.uncommittedBytes
         currentSegmentCharsAtStop = snapshot.currentSegmentChars
-        eventCounts.completed = snapshot.completedEventCount
+        eventCounts = snapshot.eventCounts
+        if let lastCompleted = snapshot.lastCompletedInstant, let stopInstant {
+            if lastCompleted <= stopInstant {
+                completedBeforeStop = true
+                lastCompletedLeadMs = Self.ms(from: lastCompleted, to: stopInstant)
+            } else {
+                completedBeforeStop = false
+                lastCompletedLeadMs = nil
+            }
+        }
+    }
+
+    /// Updates only the cumulative Realtime event counts after `commitAndFinish` returns.
+    mutating func updateEvents(from snapshot: RealtimeTimingSnapshot) {
+        eventCounts = snapshot.eventCounts
     }
 
     mutating func setCommitWait(ms: Int) {
@@ -297,5 +311,9 @@ enum DiagnosticsFiles {
 
     static func timingFile(in directory: URL) -> URL {
         directory.appendingPathComponent("timing.jsonl", isDirectory: false)
+    }
+
+    static func framesDirectory(in directory: URL) -> URL {
+        directory.appendingPathComponent("frames", isDirectory: true)
     }
 }

@@ -867,16 +867,19 @@ final class AppCoordinator {
 
             if let wsSession {
                 timing.markFinalizing(snapshot: await wsSession.timingSnapshot)
+                let commitStartedAt = pipelineClock.now()
                 do {
-                    let commitStartedAt = pipelineClock.now()
                     let wsText = try await wsSession.commitAndFinish()
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     timing.setCommitWait(ms: PipelineTimingRecording.ms(from: commitStartedAt, to: pipelineClock.now()))
+                    timing.updateEvents(from: await wsSession.timingSnapshot)
                     if !wsText.isEmpty {
                         logEvent("Realtime 完成（\(wsText.count) 字）")
                         return (wsText, "realtime", .realtimeWS, sttModel)
                     }
                 } catch {
+                    timing.setCommitWait(ms: PipelineTimingRecording.ms(from: commitStartedAt, to: pipelineClock.now()))
+                    timing.updateEvents(from: await wsSession.timingSnapshot)
                     logEvent("Realtime 异常: \(error.localizedDescription)")
                     await wsSession.cancel()
                     if !settings.realtimeFallbackToHTTP {

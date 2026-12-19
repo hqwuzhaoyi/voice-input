@@ -152,7 +152,8 @@ protocol VoiceGatewayClientProtocol: Sendable {
 }
 
 /// State of a Realtime session's accumulator, read right after the stop trigger.
-/// Feeds `committed`, `uncommittedBytesAtStop` and `currentSegmentCharsAtStop` in `PipelineTiming`.
+/// Feeds `committed`, `uncommittedBytesAtStop`, `currentSegmentCharsAtStop`,
+/// `completedBeforeStop`, `lastCompletedLeadMs`, and `events` in `PipelineTiming`.
 struct RealtimeTimingSnapshot: Sendable, Equatable {
     /// What `beginFinalizing().shouldCommit` will be: uncommitted audio is at or over the commit threshold.
     var committed: Bool
@@ -161,6 +162,26 @@ struct RealtimeTimingSnapshot: Sendable, Equatable {
     var completedEventCount: Int
     /// True when at least one `transcription.completed` arrived before this snapshot.
     var hasCompletedSegment: Bool
+    var eventCounts: PipelineTiming.EventCounts
+    var lastCompletedInstant: ContinuousClock.Instant?
+
+    init(
+        committed: Bool,
+        uncommittedBytes: Int,
+        currentSegmentChars: Int,
+        completedEventCount: Int,
+        hasCompletedSegment: Bool,
+        eventCounts: PipelineTiming.EventCounts? = nil,
+        lastCompletedInstant: ContinuousClock.Instant? = nil
+    ) {
+        self.committed = committed
+        self.uncommittedBytes = uncommittedBytes
+        self.currentSegmentChars = currentSegmentChars
+        self.completedEventCount = completedEventCount
+        self.hasCompletedSegment = hasCompletedSegment
+        self.eventCounts = eventCounts ?? PipelineTiming.EventCounts(completed: completedEventCount)
+        self.lastCompletedInstant = lastCompletedInstant
+    }
 }
 
 /// Active bidirectional Realtime WebSocket transcription session.
