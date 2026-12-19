@@ -84,6 +84,8 @@ final class AppCoordinator {
     let failureCooldownInterval: TimeInterval
     let recordingStartTimeout: TimeInterval
     private let uptimeProvider: @Sendable () -> TimeInterval
+    private let pipelineClock: any PipelineClock
+    private let timingSink: JSONLineSink
 
     // MARK: - Runtime Tasks & Transient Buffers
 
@@ -113,6 +115,12 @@ final class AppCoordinator {
     /// Last captured recording payload retained in memory for one-tap retry on transient failures.
     private(set) var lastRetryAudio: RecordingResult?
 
+    /// Stop-to-insert timings for the dictation in flight, populated only while
+    /// `settings.pipelineTimingExport` is on. Reset at every start trigger.
+    private var timing: PipelineTimingRecording
+    /// The in-flight dictation's finished audio, so a stop failure cannot report the previous one.
+    private var timingAudio: (durationMs: Int, byteCount: Int)?
+
     // MARK: - Init
 
     init(
@@ -140,7 +148,9 @@ final class AppCoordinator {
         startCooldownInterval: TimeInterval = 0.30,
         failureCooldownInterval: TimeInterval = 0.50,
         recordingStartTimeout: TimeInterval = 4.8,
-        uptimeProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+        uptimeProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        pipelineClock: any PipelineClock = ContinuousPipelineClock(),
+        timingSink: JSONLineSink? = nil
     ) {
         self.audioService = audioService
         self.hotkeyService = hotkeyService
@@ -171,6 +181,9 @@ final class AppCoordinator {
         self.failureCooldownInterval = failureCooldownInterval
         self.recordingStartTimeout = recordingStartTimeout
         self.uptimeProvider = uptimeProvider
+        self.pipelineClock = pipelineClock
+        self.timingSink = timingSink ?? JSONLineSink(fileURL: DiagnosticsFiles.timingFile(in: DiagnosticsFiles.directory()))
+        self.timing = PipelineTimingRecording(clock: pipelineClock)
 
         self.settings = settingsStore.load()
         self.gatewayAPIKey = (try? keychain.read(key: .gatewayAPIKey)) ?? ""
@@ -270,6 +283,7 @@ final class AppCoordinator {
                 return cancelPendingStart(reason: "启动阶段松开热键")
             }
             if case .recording(let locked, _, _) = hudState, !locked {
+                timing.markStopped()
                 let task = Task { @MainActor [weak self] in
                     guard let self else { return }
                     await self.finishRecordingAndDeliver()
@@ -288,6 +302,7 @@ final class AppCoordinator {
                 return nil
             case .recording(let locked, _, _):
                 if locked {
+                    timing.markStopped()
                     let task = Task { @MainActor [weak self] in
                         guard let self else { return }
                         await self.finishRecordingAndDeliver()
@@ -337,6 +352,7 @@ final class AppCoordinator {
     func stopManualRecording() async {
         switch hudState {
         case .recording:
+            timing.markStopped()
             await finishRecordingAndDeliver()
         case .starting:
             let task = cancelPendingStart(reason: "手动取消启动")
@@ -353,6 +369,8 @@ final class AppCoordinator {
             return
         }
         logEvent("取消录音")
+        timing.markStopped()
+        finishTiming(outcome: PipelineTiming.outcomeCancelled, failReason: "cancelled")
         startGeneration &+= 1
         activeStartTask?.cancel()
         activeStartTask = nil
@@ -447,6 +465,9 @@ final class AppCoordinator {
         startGeneration &+= 1
         let gen = startGeneration
         hudState = .starting(locked: locked)
+        if settings.pipelineTimingExport {
+            timing.begin(stopTrigger: locked ? "doubleTap" : "hold")
+        }
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -535,6 +556,7 @@ final class AppCoordinator {
         switch outcome {
         case .finished:
             let startElapsedMs = Int(((uptimeProvider() - startBeginUptime) * 1000).rounded())
+            timing.markRecordingStarted()
             let startedAt = Date()
             hudState = .recording(locked: locked, startedAt: startedAt, liveTranscript: "")
             let capturePath = audioService.lastCapturePathDescription
@@ -562,6 +584,7 @@ final class AppCoordinator {
             logEvent("启动录音失败: \(error.localizedDescription)\(diagSegment)")
             if settings.playSoundEffects { onSoundError?() }
             hudState = .error(message: error.localizedDescription, canRetry: false)
+            timing.discard()
 
         case .timedOut:
             startGeneration &+= 1
@@ -575,6 +598,7 @@ final class AppCoordinator {
             logEvent("启动录音超时（>\(timeoutMs)ms），已中止启动并自动清理")
             if settings.playSoundEffects { onSoundError?() }
             hudState = .error(message: "麦克风启动超时，请检查音频/蓝牙设备连接后重试。", canRetry: false)
+            timing.discard()
 
             let audio = audioService
             let media = mediaController
@@ -680,6 +704,8 @@ final class AppCoordinator {
         do {
             // Stop first so AudioRecordingService flushes any trailing 24 kHz chunk into pcmChunkStream.
             recording = try await audioService.stopRecording()
+            timing.markAudioSettled()
+            timingAudio = (durationMs: Int((recording.duration * 1000).rounded()), byteCount: recording.byteCount)
             activeAudioCaptureGeneration = nil
             lastRecordingEndedUptime = uptimeProvider()
             airband.endRecordingSession()
@@ -700,6 +726,7 @@ final class AppCoordinator {
             resetLiveMeters()
             if settings.playSoundEffects { onSoundError?() }
             hudState = .error(message: error.localizedDescription, canRetry: false)
+            finishTiming(outcome: PipelineTiming.outcomeFailed, failReason: Self.timingFailureReason(error))
             return
         }
 
@@ -707,6 +734,9 @@ final class AppCoordinator {
         if let connectTask = realtimeConnectTask {
             _ = await connectTask.value
             realtimeConnectTask = nil
+        }
+        if activeMode == .realtimeWS {
+            timing.markHandshakeDone()
         }
 
         if activeMode == .realtimeWS {
@@ -761,6 +791,7 @@ final class AppCoordinator {
 
             if settings.enableLLMRewrite {
                 hudState = .polishing
+                timing.markLLMStarted()
                 do {
                     let rewritten = try await llmClient.rewrite(
                         text: rawText,
@@ -777,12 +808,16 @@ final class AppCoordinator {
                     logEvent("LLM 润色失败，保留原文: \(error.localizedDescription)")
                     // Graceful fallback: keep raw STT text so dictation is never lost.
                 }
+                timing.markLLMFinished()
             }
 
+            timing.markPasteStarted()
             let delivery = await pasteController.deliver(
                 text: finalText,
                 restoreClipboard: settings.restoreClipboardAfterPaste
             )
+            timing.markPasteFinished()
+            finishTiming(outcome: Self.timingOutcome(delivery), failReason: nil)
             logEvent("文本输出（\(Self.describeDelivery(delivery))），长度 \(finalText.count) 字")
 
             let entry = TranscriptEntry(
@@ -808,6 +843,7 @@ final class AppCoordinator {
             scheduleAutoDismiss()
         } catch {
             logEvent("转写流程失败: \(error.localizedDescription)")
+            finishTiming(outcome: PipelineTiming.outcomeFailed, failReason: Self.timingFailureReason(error))
             if settings.playSoundEffects { onSoundError?() }
             hudState = .error(
                 message: error.localizedDescription,
@@ -830,9 +866,12 @@ final class AppCoordinator {
             }
 
             if let wsSession {
+                timing.markFinalizing(snapshot: await wsSession.timingSnapshot)
                 do {
+                    let commitStartedAt = pipelineClock.now()
                     let wsText = try await wsSession.commitAndFinish()
                         .trimmingCharacters(in: .whitespacesAndNewlines)
+                    timing.setCommitWait(ms: PipelineTimingRecording.ms(from: commitStartedAt, to: pipelineClock.now()))
                     if !wsText.isEmpty {
                         logEvent("Realtime 完成（\(wsText.count) 字）")
                         return (wsText, "realtime", .realtimeWS, sttModel)
@@ -848,6 +887,7 @@ final class AppCoordinator {
 
             if settings.realtimeFallbackToHTTP {
                 logEvent("Realtime 无结果，自动回退 HTTP STT（\(settings.sttModel)）")
+                timing.markHTTPStarted()
                 let fallback = try await gatewayClient.transcribe(
                     wavData: recording.wavData,
                     settings: settings,
@@ -855,6 +895,7 @@ final class AppCoordinator {
                 )
                 let cleaned = fallback.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !cleaned.isEmpty else { throw VoiceInputError.emptyTranscript }
+                timing.markHTTPFinished(fallback: true)
                 logEvent("HTTP 回退转写完成（provider=\(fallback.provider ?? "-"), \(fallback.latencyMs)ms）")
                 return (cleaned, fallback.provider, .batchHTTP, settings.sttModel)
             }
@@ -863,6 +904,7 @@ final class AppCoordinator {
             throw VoiceInputError.realtimeConnectionFailed(detail)
         }
 
+        timing.markHTTPStarted()
         let result = try await gatewayClient.transcribe(
             wavData: recording.wavData,
             settings: settings,
@@ -870,6 +912,7 @@ final class AppCoordinator {
         )
         let cleaned = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { throw VoiceInputError.emptyTranscript }
+        timing.markHTTPFinished(fallback: false)
         logEvent("HTTP 转写完成（provider=\(result.provider ?? "-"), \(result.latencyMs)ms）")
         return (cleaned, result.provider, .batchHTTP, sttModel)
     }
@@ -1015,6 +1058,69 @@ final class AppCoordinator {
     private func resetLiveMeters() {
         audioLevels = Array(repeating: 0, count: 9)
         recordingDuration = 0
+    }
+
+    /// Writes the timing record for the dictation that just ended, when the switch is on.
+    /// Records only dictations that reached a stop trigger; cancelled during start writes nothing.
+    private func finishTiming(outcome: String, failReason: String?) {
+        guard settings.pipelineTimingExport, timing.hasStop else { return }
+        let record = timing.makeRecord(
+            appVersion: currentAppVersion,
+            mode: settings.transcriptionMode == .realtimeWS ? PipelineTiming.modeRealtime : PipelineTiming.modeHTTP,
+            sttModel: sttModelForTiming,
+            polish: settings.enableLLMRewrite,
+            polishModel: settings.enableLLMRewrite ? settings.llmModel : nil,
+            audioMs: timingAudio?.durationMs ?? 0,
+            audioBytes: timingAudio?.byteCount ?? 0,
+            outcome: outcome,
+            failReason: failReason
+        )
+        if let record {
+            timingSink.append(record)
+        }
+        timing.discard()
+        timingAudio = nil
+    }
+
+    private static func timingOutcome(_ delivery: DeliveryOutcome) -> String {
+        switch delivery {
+        case .pasted: return PipelineTiming.outcomePasted
+        case .copiedOnly: return PipelineTiming.outcomeCopied
+        }
+    }
+
+    /// Stable, content-free failure labels so `failReason` groups cleanly and never leaks transcripts.
+    private static func timingFailureReason(_ error: Error) -> String {
+        if let error = error as? VoiceInputError {
+            switch error {
+            case .emptyTranscript: return "emptyTranscript"
+            case .realtimeConnectionFailed: return "realtimeConnectionFailed"
+            case .networkFailure: return "networkFailure"
+            case .unauthorized: return "unauthorized"
+            case .gatewayRateLimited: return "rateLimited"
+            case .gatewayServerError: return "gatewayServerError"
+            case .payloadTooLarge: return "payloadTooLarge"
+            case .recordingTooShort: return "recordingTooShort"
+            case .emptyAudioData: return "emptyAudioData"
+            case .invalidResponse: return "invalidResponse"
+            case .audioEngineFailure: return "audioEngineFailure"
+            case .llmRewriteFailed: return "llmRewriteFailed"
+            case .storageError: return "storageError"
+            case .keychainError: return "keychainError"
+            case .microphonePermissionDenied, .accessibilityPermissionMissing, .inputMonitoringPermissionMissing:
+                return "permission"
+            case .invalidGatewayURL: return "invalidGatewayURL"
+            case .updateFailed: return "updateFailed"
+            }
+        }
+        if error is CancellationError { return "cancelled" }
+        return "other"
+    }
+
+    private var sttModelForTiming: String {
+        settings.transcriptionMode == .realtimeWS
+            ? RealtimeTranscriptionClient.resolvedTranscriptionModel(from: settings.realtimeModel)
+            : settings.sttModel
     }
 
     private func scheduleAutoDismiss() {

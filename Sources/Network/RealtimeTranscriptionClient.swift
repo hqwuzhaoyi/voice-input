@@ -108,6 +108,8 @@ struct RealtimeTranscriptAccumulator: Sendable {
     private(set) var isFinalizing: Bool = false
     private(set) var useLegacySchema: Bool = false
     private(set) var didRetryLegacySchema: Bool = false
+    /// Number of `conversation.item.input_audio_transcription.completed` events handled.
+    private(set) var completedCount: Int = 0
 
     mutating func recordAppendedAudio(byteCount: Int) {
         guard byteCount > 0 else { return }
@@ -176,6 +178,7 @@ struct RealtimeTranscriptAccumulator: Sendable {
             ]
 
         case "conversation.item.input_audio_transcription.completed":
+            completedCount += 1
             let transcript = object["transcript"] as? String
             if let itemID = object["item_id"] as? String, !itemID.isEmpty {
                 registerItemIDIfNeeded(itemID)
@@ -450,6 +453,10 @@ final class RealtimeTranscriptionSession: RealtimeTranscriptionSessionProtocol, 
         continuation.finish()
     }
 
+    var timingSnapshot: RealtimeTimingSnapshot {
+        get async { await state.timingSnapshot() }
+    }
+
     // MARK: - Receive Loop & Waiters
 
     private func runReceiveLoop() async {
@@ -661,6 +668,16 @@ private actor RealtimeSessionState {
 
     func finishAndSnapshotText() -> String {
         accumulator.fullJoinedText
+    }
+
+    func timingSnapshot() -> RealtimeTimingSnapshot {
+        RealtimeTimingSnapshot(
+            committed: accumulator.isFinalizing ? accumulator.awaitingManualCommit : accumulator.uncommittedBytes >= 4_800,
+            uncommittedBytes: accumulator.uncommittedBytes,
+            currentSegmentChars: accumulator.currentSegment.count,
+            completedEventCount: accumulator.completedCount,
+            hasCompletedSegment: accumulator.completedCount > 0
+        )
     }
 
     func handleTransportFailure(_ message: String) -> TransportFailureOutcome {

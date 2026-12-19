@@ -151,10 +151,25 @@ protocol VoiceGatewayClientProtocol: Sendable {
     func testConnection(baseURL: String, apiKey: String?) async -> GatewayHealthResult
 }
 
+/// State of a Realtime session's accumulator, read right after the stop trigger.
+/// Feeds `committed`, `uncommittedBytesAtStop` and `currentSegmentCharsAtStop` in `PipelineTiming`.
+struct RealtimeTimingSnapshot: Sendable, Equatable {
+    /// What `beginFinalizing().shouldCommit` will be: uncommitted audio is at or over the commit threshold.
+    var committed: Bool
+    var uncommittedBytes: Int
+    var currentSegmentChars: Int
+    var completedEventCount: Int
+    /// True when at least one `transcription.completed` arrived before this snapshot.
+    var hasCompletedSegment: Bool
+}
+
 /// Active bidirectional Realtime WebSocket transcription session.
 protocol RealtimeTranscriptionSessionProtocol: Sendable {
     /// Incremental connection, delta, replacement, completion, and error events.
     var events: AsyncStream<RealtimeTranscriptEvent> { get }
+
+    /// Accumulator state for pipeline timing; only read while `pipelineTimingExport` is on.
+    var timingSnapshot: RealtimeTimingSnapshot { get async }
 
     /// Appends a 24 kHz mono signed 16-bit LE PCM audio frame to the Realtime input buffer.
     func sendAudioChunk(_ pcm16Data: Data) async throws
@@ -164,6 +179,13 @@ protocol RealtimeTranscriptionSessionProtocol: Sendable {
 
     /// Cancels and closes the Realtime session cleanly.
     func cancel() async
+}
+
+extension RealtimeTranscriptionSessionProtocol {
+    /// Sessions that do not track accumulator state report an empty snapshot.
+    var timingSnapshot: RealtimeTimingSnapshot {
+        RealtimeTimingSnapshot(committed: false, uncommittedBytes: 0, currentSegmentChars: 0, completedEventCount: 0, hasCompletedSegment: false)
+    }
 }
 
 /// Factory/client for opening `GET /v1/realtime` streaming transcription sessions.
