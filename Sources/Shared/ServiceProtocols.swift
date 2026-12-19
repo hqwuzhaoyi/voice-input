@@ -154,15 +154,19 @@ protocol VoiceGatewayClientProtocol: Sendable {
 /// State of a Realtime session's accumulator, read right after the stop trigger.
 /// Feeds `committed`, `uncommittedBytesAtStop`, `currentSegmentCharsAtStop`,
 /// `completedBeforeStop`, `lastCompletedLeadMs`, and `events` in `PipelineTiming`.
+/// Uses primitive fields only because `VoiceInputKeyboard` compiles this file without `PipelineTiming.swift`.
 struct RealtimeTimingSnapshot: Sendable, Equatable {
     /// What `beginFinalizing().shouldCommit` will be: uncommitted audio is at or over the commit threshold.
     var committed: Bool
     var uncommittedBytes: Int
     var currentSegmentChars: Int
+    var speechStartedEventCount: Int
+    var speechStoppedEventCount: Int
+    var deltaEventCount: Int
     var completedEventCount: Int
+    var failedEventCount: Int
     /// True when at least one `transcription.completed` arrived before this snapshot.
     var hasCompletedSegment: Bool
-    var eventCounts: PipelineTiming.EventCounts
     var lastCompletedInstant: ContinuousClock.Instant?
 
     init(
@@ -171,15 +175,21 @@ struct RealtimeTimingSnapshot: Sendable, Equatable {
         currentSegmentChars: Int,
         completedEventCount: Int,
         hasCompletedSegment: Bool,
-        eventCounts: PipelineTiming.EventCounts? = nil,
+        speechStartedEventCount: Int = 0,
+        speechStoppedEventCount: Int = 0,
+        deltaEventCount: Int = 0,
+        failedEventCount: Int = 0,
         lastCompletedInstant: ContinuousClock.Instant? = nil
     ) {
         self.committed = committed
         self.uncommittedBytes = uncommittedBytes
         self.currentSegmentChars = currentSegmentChars
+        self.speechStartedEventCount = speechStartedEventCount
+        self.speechStoppedEventCount = speechStoppedEventCount
+        self.deltaEventCount = deltaEventCount
         self.completedEventCount = completedEventCount
+        self.failedEventCount = failedEventCount
         self.hasCompletedSegment = hasCompletedSegment
-        self.eventCounts = eventCounts ?? PipelineTiming.EventCounts(completed: completedEventCount)
         self.lastCompletedInstant = lastCompletedInstant
     }
 }

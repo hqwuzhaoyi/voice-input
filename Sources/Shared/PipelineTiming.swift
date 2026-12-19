@@ -67,6 +67,10 @@ struct ContinuousPipelineClock: PipelineClock {
 struct PipelineTimingRecording {
     let clock: any PipelineClock
 
+    init(clock: any PipelineClock) {
+        self.clock = clock
+    }
+
     private(set) var stopTrigger: String = ""
     private(set) var startedAtWallClock: Date?
     private var startInstant: ContinuousClock.Instant?
@@ -143,7 +147,7 @@ struct PipelineTimingRecording {
         committed = snapshot.committed
         uncommittedBytesAtStop = snapshot.uncommittedBytes
         currentSegmentCharsAtStop = snapshot.currentSegmentChars
-        eventCounts = snapshot.eventCounts
+        eventCounts = Self.eventCounts(from: snapshot)
         if let lastCompleted = snapshot.lastCompletedInstant, let stopInstant {
             if lastCompleted <= stopInstant {
                 completedBeforeStop = true
@@ -157,7 +161,17 @@ struct PipelineTimingRecording {
 
     /// Updates only the cumulative Realtime event counts after `commitAndFinish` returns.
     mutating func updateEvents(from snapshot: RealtimeTimingSnapshot) {
-        eventCounts = snapshot.eventCounts
+        eventCounts = Self.eventCounts(from: snapshot)
+    }
+
+    private static func eventCounts(from snapshot: RealtimeTimingSnapshot) -> PipelineTiming.EventCounts {
+        PipelineTiming.EventCounts(
+            speechStarted: snapshot.speechStartedEventCount,
+            speechStopped: snapshot.speechStoppedEventCount,
+            delta: snapshot.deltaEventCount,
+            completed: snapshot.completedEventCount,
+            failed: snapshot.failedEventCount
+        )
     }
 
     mutating func setCommitWait(ms: Int) {

@@ -184,9 +184,12 @@ final class RealtimeFrameDumperTests: XCTestCase {
             committed: false,
             uncommittedBytes: 1_200,
             currentSegmentChars: 0,
-            completedEventCount: 1,
+            completedEventCount: accumulator.eventCounts.completed,
             hasCompletedSegment: true,
-            eventCounts: accumulator.eventCounts,
+            speechStartedEventCount: accumulator.eventCounts.speechStarted,
+            speechStoppedEventCount: accumulator.eventCounts.speechStopped,
+            deltaEventCount: accumulator.eventCounts.delta,
+            failedEventCount: accumulator.eventCounts.failed,
             lastCompletedInstant: completedBefore
         ))
         let beforeRecord = rec.makeRecord(
@@ -216,9 +219,12 @@ final class RealtimeFrameDumperTests: XCTestCase {
             committed: true,
             uncommittedBytes: 4_800,
             currentSegmentChars: 0,
-            completedEventCount: 1,
+            completedEventCount: accumulator.eventCounts.completed,
             hasCompletedSegment: true,
-            eventCounts: accumulator.eventCounts,
+            speechStartedEventCount: accumulator.eventCounts.speechStarted,
+            speechStoppedEventCount: accumulator.eventCounts.speechStopped,
+            deltaEventCount: accumulator.eventCounts.delta,
+            failedEventCount: accumulator.eventCounts.failed,
             lastCompletedInstant: completedAfter
         ))
         let afterRecord = rec2.makeRecord(

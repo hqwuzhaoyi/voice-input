@@ -895,7 +895,10 @@ private actor RealtimeSessionState {
             currentSegmentChars: accumulator.currentSegment.count,
             completedEventCount: accumulator.completedCount,
             hasCompletedSegment: accumulator.completedCount > 0,
-            eventCounts: accumulator.eventCounts,
+            speechStartedEventCount: accumulator.eventCounts.speechStarted,
+            speechStoppedEventCount: accumulator.eventCounts.speechStopped,
+            deltaEventCount: accumulator.eventCounts.delta,
+            failedEventCount: accumulator.eventCounts.failed,
             lastCompletedInstant: lastCompletedInstant
         )
     }
