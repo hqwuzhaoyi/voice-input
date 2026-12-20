@@ -151,10 +151,56 @@ protocol VoiceGatewayClientProtocol: Sendable {
     func testConnection(baseURL: String, apiKey: String?) async -> GatewayHealthResult
 }
 
+/// State of a Realtime session's accumulator, read right after the stop trigger.
+/// Feeds `committed`, `uncommittedBytesAtStop`, `currentSegmentCharsAtStop`,
+/// `completedBeforeStop`, `lastCompletedLeadMs`, and `events` in `PipelineTiming`.
+/// Uses primitive fields only because `VoiceInputKeyboard` compiles this file without `PipelineTiming.swift`.
+struct RealtimeTimingSnapshot: Sendable, Equatable {
+    /// What `beginFinalizing().shouldCommit` will be: uncommitted audio is at or over the commit threshold.
+    var committed: Bool
+    var uncommittedBytes: Int
+    var currentSegmentChars: Int
+    var speechStartedEventCount: Int
+    var speechStoppedEventCount: Int
+    var deltaEventCount: Int
+    var completedEventCount: Int
+    var failedEventCount: Int
+    /// True when at least one `transcription.completed` arrived before this snapshot.
+    var hasCompletedSegment: Bool
+    var lastCompletedInstant: ContinuousClock.Instant?
+
+    init(
+        committed: Bool,
+        uncommittedBytes: Int,
+        currentSegmentChars: Int,
+        completedEventCount: Int,
+        hasCompletedSegment: Bool,
+        speechStartedEventCount: Int = 0,
+        speechStoppedEventCount: Int = 0,
+        deltaEventCount: Int = 0,
+        failedEventCount: Int = 0,
+        lastCompletedInstant: ContinuousClock.Instant? = nil
+    ) {
+        self.committed = committed
+        self.uncommittedBytes = uncommittedBytes
+        self.currentSegmentChars = currentSegmentChars
+        self.speechStartedEventCount = speechStartedEventCount
+        self.speechStoppedEventCount = speechStoppedEventCount
+        self.deltaEventCount = deltaEventCount
+        self.completedEventCount = completedEventCount
+        self.failedEventCount = failedEventCount
+        self.hasCompletedSegment = hasCompletedSegment
+        self.lastCompletedInstant = lastCompletedInstant
+    }
+}
+
 /// Active bidirectional Realtime WebSocket transcription session.
 protocol RealtimeTranscriptionSessionProtocol: Sendable {
     /// Incremental connection, delta, replacement, completion, and error events.
     var events: AsyncStream<RealtimeTranscriptEvent> { get }
+
+    /// Accumulator state for pipeline timing; only read while `pipelineTimingExport` is on.
+    var timingSnapshot: RealtimeTimingSnapshot { get async }
 
     /// Appends a 24 kHz mono signed 16-bit LE PCM audio frame to the Realtime input buffer.
     func sendAudioChunk(_ pcm16Data: Data) async throws
@@ -164,6 +210,13 @@ protocol RealtimeTranscriptionSessionProtocol: Sendable {
 
     /// Cancels and closes the Realtime session cleanly.
     func cancel() async
+}
+
+extension RealtimeTranscriptionSessionProtocol {
+    /// Sessions that do not track accumulator state report an empty snapshot.
+    var timingSnapshot: RealtimeTimingSnapshot {
+        RealtimeTimingSnapshot(committed: false, uncommittedBytes: 0, currentSegmentChars: 0, completedEventCount: 0, hasCompletedSegment: false)
+    }
 }
 
 /// Factory/client for opening `GET /v1/realtime` streaming transcription sessions.
