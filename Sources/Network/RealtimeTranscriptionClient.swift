@@ -725,6 +725,13 @@ actor RealtimeFrameDumper {
         ]
         if Self.retainedPayloadEventTypes.contains(type) {
             line["payload"] = object
+        } else if type == "input_audio_buffer.committed",
+                  let itemID = object["item_id"] as? String,
+                  !itemID.isEmpty {
+            line["payload"] = [
+                "type": type,
+                "item_id": itemID
+            ]
         }
         writeLine(line)
     }

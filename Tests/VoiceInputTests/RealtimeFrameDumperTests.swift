@@ -51,7 +51,7 @@ final class RealtimeFrameDumperTests: XCTestCase {
         await dumper.recordIncomingEventData(Data(speechStopped.utf8))
 
         clock.advance(ms: 5)
-        let committed = #"{"type":"input_audio_buffer.committed","item_id":"item_1","audio":"AAAA_FAKE_AUDIO_BYTES"}"#
+        let committed = #"{"type":"input_audio_buffer.committed","item_id":"item_1","audio":"AAAA_FAKE_AUDIO_BYTES","transcript":"SHOULD_BE_STRIPPED","previous_item_id":"prev_1"}"#
         await dumper.recordIncomingEventData(Data(committed.utf8))
 
         clock.advance(ms: 25)
@@ -84,6 +84,8 @@ final class RealtimeFrameDumperTests: XCTestCase {
         XCTAssertFalse(raw.contains("Authorization"), "request headers must never appear in frame dump")
         XCTAssertFalse(raw.contains("Bearer"), "bearer tokens must never appear in frame dump")
         XCTAssertFalse(raw.contains("AAAA_FAKE_AUDIO_BYTES"), "audio payload must never appear in frame dump")
+        XCTAssertFalse(raw.contains("SHOULD_BE_STRIPPED"), "transcript on committed must be stripped")
+        XCTAssertFalse(raw.contains("prev_1"), "extra fields on committed must be stripped")
 
         let objects = try raw
             .split(separator: "\n", omittingEmptySubsequences: true)
@@ -122,9 +124,13 @@ final class RealtimeFrameDumperTests: XCTestCase {
         XCTAssertEqual((objects[7]["payload"] as? [String: Any])?["transcript"] as? String, "你好")
         XCTAssertEqual(objects[8]["type"] as? String, "conversation.item.input_audio_transcription.failed")
 
-        // 6: input_audio_buffer.committed drops payload
-        XCTAssertEqual(Set(objects[6].keys), ["t_us", "dir", "kind", "type"])
+        // 6: input_audio_buffer.committed retains only type and item_id in payload
+        XCTAssertEqual(Set(objects[6].keys), ["t_us", "dir", "kind", "type", "payload"])
         XCTAssertEqual(objects[6]["type"] as? String, "input_audio_buffer.committed")
+        let committedPayload = try XCTUnwrap(objects[6]["payload"] as? [String: Any])
+        XCTAssertEqual(Set(committedPayload.keys), ["type", "item_id"])
+        XCTAssertEqual(committedPayload["type"] as? String, "input_audio_buffer.committed")
+        XCTAssertEqual(committedPayload["item_id"] as? String, "item_1")
 
         // 9: client decision at beginFinalizing
         XCTAssertEqual(Set(objects[9].keys), ["t_us", "kind", "decision"])
@@ -141,6 +147,57 @@ final class RealtimeFrameDumperTests: XCTestCase {
         XCTAssertEqual(Set(objects[10].keys), ["t_us", "dir", "kind", "type"])
         XCTAssertEqual(objects[10]["t_us"] as? Int, 102_000)
         XCTAssertEqual(objects[10]["type"] as? String, "input_audio_buffer.commit")
+    }
+
+    func testCommittedWithoutItemIDOmitsPayloadAndWithItemIDReplaysCleanly() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vi-frames-commit-replay-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let dumper = RealtimeFrameDumper(directory: directory, clock: ManualPipelineClock())
+        await dumper.recordOutgoingEvent(type: "session.update")
+        await dumper.recordOutgoingAudio(bytes: 9_600)
+        await dumper.recordIncomingEventData(Data(
+            #"{"type":"input_audio_buffer.committed","item_id":"item_42","audio":"SECRET_AUDIO","transcript":"SECRET_TEXT"}"#.utf8
+        ))
+        await dumper.recordIncomingEventData(Data(
+            #"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_42","transcript":"你好"}"#.utf8
+        ))
+        // A committed event with no item_id must omit payload and still strip sensitive fields.
+        await dumper.recordIncomingEventData(Data(
+            #"{"type":"input_audio_buffer.committed","audio":"SECRET_AUDIO_2"}"#.utf8
+        ))
+
+        let raw = try String(contentsOf: dumper.fileURL, encoding: .utf8)
+        XCTAssertFalse(raw.contains("SECRET_AUDIO"))
+        XCTAssertFalse(raw.contains("SECRET_TEXT"))
+
+        let frames = try raw
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map { try XCTUnwrap(try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
+        XCTAssertEqual(frames.count, 5)
+        XCTAssertEqual(Set(frames[4].keys), ["t_us", "dir", "kind", "type"])
+
+        // Replay the first four frames (matched item_id commit + completed) into the accumulator.
+        var accumulator = RealtimeTranscriptAccumulator()
+        for frame in frames[0..<4] {
+            let dir = frame["dir"] as? String
+            let kind = frame["kind"] as? String
+            if dir == "out", kind == "audio", let bytes = frame["bytes"] as? Int {
+                accumulator.recordAppendedAudio(byteCount: bytes)
+            } else if dir == "in", kind == "event", let type = frame["type"] as? String {
+                let eventObject = (frame["payload"] as? [String: Any]) ?? ["type": type]
+                let data = try JSONSerialization.data(withJSONObject: eventObject, options: [])
+                _ = accumulator.processEventData(data)
+            }
+        }
+
+        XCTAssertEqual(accumulator.pendingAnonymousCommits, 0)
+        XCTAssertTrue(accumulator.pendingItemIDs.isEmpty)
+        let plan = accumulator.beginFinalizing()
+        XCTAssertFalse(plan.shouldCommit)
+        XCTAssertFalse(plan.shouldWaitForTranscription)
+        XCTAssertEqual(accumulator.fullJoinedText, "你好")
     }
 
     func testTwoSessionsWithSameWallClockWriteDistinctFiles() async throws {
